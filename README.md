@@ -8,11 +8,14 @@
 
 No uploads. No watermarks. No sign-ups. Works offline once loaded.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-0f766e.svg)](./LICENSE)
-[![React 18](https://img.shields.io/badge/React-18-14b8a6.svg)](https://react.dev)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5-0f766e.svg)](https://www.typescriptlang.org)
-[![Vite](https://img.shields.io/badge/Vite-6-0d9488.svg)](https://vite.dev)
-[![100% Client-Side](https://img.shields.io/badge/Privacy-100%25%20Client--Side-10b981.svg)](#privacy)
+**[🚀 Try Live App → openfolio-nine.vercel.app](https://openfolio-nine.vercel.app/)**
+
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Vercel-0f766e?style=flat-square)](https://openfolio-nine.vercel.app/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0f766e.svg?style=flat-square)](./LICENSE)
+[![React 18](https://img.shields.io/badge/React-18-14b8a6.svg?style=flat-square)](https://react.dev)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5-0f766e.svg?style=flat-square)](https://www.typescriptlang.org)
+[![Vite](https://img.shields.io/badge/Vite-6-0d9488.svg?style=flat-square)](https://vite.dev)
+[![100% Client-Side](https://img.shields.io/badge/Privacy-100%25%20Client--Side-10b981.svg?style=flat-square)](#privacy)
 
 </div>
 
