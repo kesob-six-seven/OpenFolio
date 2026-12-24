@@ -20,6 +20,9 @@ pnpm-debug.log*
 # TypeScript incremental build cache
 *.tsbuildinfo
 
+# Packaged static upload bundles
+openfolio-vercel.zip
+
 # Editor / OS junk
 .vscode/*
 !.vscode/extensions.json
