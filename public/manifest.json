@@ -1,0 +1,16 @@
+{
+  "name": "OpenFolio — Local PDF & Document Studio",
+  "short_name": "OpenFolio",
+  "description": "Free, open-source, 100% browser-local PDF toolkit & universal document editor. 70+ tools, zero uploads.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d0d0d",
+  "theme_color": "#0f766e",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='44' fill='%230F766E'/%3E%3Cpath d='M54 51a9 9 0 0 1 9-9h45l30 30v69a9 9 0 0 1-9 9H63a9 9 0 0 1-9-9V51z' fill='white'/%3E%3Cpath d='M108 42v24a6 6 0 0 0 6 6h24' fill='%2399F6E4'/%3E%3Cpath d='M72 96h48M72 117h33' stroke='%230F766E' stroke-width='10' stroke-linecap='round'/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml"
+    }
+  ]
+}
