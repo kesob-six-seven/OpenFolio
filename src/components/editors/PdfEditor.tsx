@@ -26,7 +26,7 @@ import {
   Loader2,
   X,
 } from 'lucide-react';
-import type { OpenDocument, PdfAnnotation, PdfTool } from '../../types';
+import type { OpenDocument, PdfAnnotation, PdfEditorSnapshot, PdfPageEntry, PdfTool } from '../../types';
 import {
   extractPdfPageText,
   loadPdfDocument,
@@ -44,22 +44,41 @@ interface PdfEditorProps {
   onToast: (type: 'success' | 'error' | 'info' | 'warning', title: string, desc?: string) => void;
 }
 
-interface PageEntry {
-  key: string;
-  originalIndex: number; // 0-based in source PDF
-  addedRotation: number; // 0, 90, 180, 270
-}
-
 const COLORS = ['#0f766e', '#18181b', '#dc2626', '#2563eb', '#d97706', '#7c3aed', '#facc15'];
+
+/** Moves an annotation along when its page is turned 90° clockwise. `w`/`h`: displayed page size before. */
+function rotateAnnotation(a: PdfAnnotation, w: number, h: number): PdfAnnotation {
+  const clamp = (v: number, max = 0.95) => Math.max(0, Math.min(max, v));
+  switch (a.type) {
+    case 'draw':
+    case 'highlight':
+      return { ...a, points: a.points.map((p) => ({ x: 1 - p.y, y: p.x })) };
+    case 'rect':
+    case 'ellipse':
+      return { ...a, x: 1 - a.y - a.h, y: a.x, w: a.h, h: a.w };
+    case 'arrow':
+      return { ...a, x: 1 - a.y, y: a.x, w: -a.h, h: a.w };
+    case 'image': {
+      // Stays upright and keeps its size, centred on the same spot
+      const nw = Math.min(1, (a.w * w) / h);
+      const nh = Math.min(1, (a.h * h) / w);
+      return { ...a, x: clamp(1 - (a.y + a.h / 2) - nw / 2), y: clamp(a.x + a.w / 2 - nh / 2), w: nw, h: nh };
+    }
+    default:
+      return { ...a, x: clamp(1 - a.y - 0.05, 0.85), y: clamp(a.x) };
+  }
+}
 
 export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) => {
   const [pdfProxy, setPdfProxy] = useState<PDFDocumentProxy | null>(null);
-  const [pages, setPages] = useState<PageEntry[]>([]);
+  const saved = doc.pdfState;
+  const [pages, setPages] = useState<PdfPageEntry[]>(saved?.pages ?? []);
   const [thumbs, setThumbs] = useState<Record<number, string>>({});
-  const [activePage, setActivePage] = useState(0); // index into `pages`
-  const [zoom, setZoom] = useState(0.95);
+  const [activePage, setActivePage] = useState(saved?.activePage ?? 0); // index into `pages`
+  const [zoom, setZoom] = useState(saved?.zoom ?? 0.95);
   const [showSidebar, setShowSidebar] = useState(true);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
 
   // Annotation state + undo/redo
@@ -69,15 +88,29 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
   const [fontSize, setFontSize] = useState(15);
   const [whiteoutBg, setWhiteoutBg] = useState(false);
 
-  const [annotations, setAnnotations] = useState<PdfAnnotation[]>([]);
-  const [history, setHistory] = useState<PdfAnnotation[][]>([]);
-  const [future, setFuture] = useState<PdfAnnotation[][]>([]);
+  const [annotations, setAnnotations] = useState<PdfAnnotation[]>(saved?.annotations ?? []);
+  const [history, setHistory] = useState<PdfEditorSnapshot[]>(saved?.history ?? []);
+  const [future, setFuture] = useState<PdfEditorSnapshot[]>(saved?.future ?? []);
   const [selectedAnnId, setSelectedAnnId] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
 
   // Drawing draft state
   const [draftAnn, setDraftAnn] = useState<PdfAnnotation | null>(null);
-  const dragRef = useRef<{ id: string; startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const dragRef = useRef<{ id: string; startX: number; startY: number; origX: number; origY: number; moved?: boolean } | null>(null);
+  /** Text box whose current editing session already has an undo step */
+  const textUndoRef = useRef<string | null>(null);
+
+  // Always the latest values, for async callbacks and undo snapshots
+  const currentRef = useRef<PdfEditorSnapshot>({ pages, annotations });
+  currentRef.current = { pages, annotations };
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  // Keep all edits in the document, so they survive switching tabs or views
+  useEffect(() => {
+    if (pages.length === 0 || dragRef.current) return;
+    onChangeRef.current({ pdfState: { pages, annotations, history, future, activePage, zoom } });
+  }, [pages, annotations, history, future, activePage, zoom]);
 
   // Search state
   const [showSearch, setShowSearch] = useState(false);
@@ -104,15 +137,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
     const load = async () => {
       if (!doc.bytes) return;
       setLoading(true);
-      setAnnotations([]);
-      setHistory([]);
-      setFuture([]);
-      setSelectedAnnId(null);
-      setEditingTextId(null);
-      setActivePage(0);
-      setThumbs({});
-      setPageTexts({});
-      setSearchHits([]);
+      setLoadError('');
       try {
         const proxy = await loadPdfDocument(doc.bytes);
         if (cancelled) {
@@ -121,8 +146,8 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
         }
         activeProxy = proxy;
         setPdfProxy(proxy);
-        setPages(
-          Array.from({ length: proxy.numPages }, (_, i) => ({
+        setPages((prev) =>
+          prev.length > 0 ? prev : Array.from({ length: proxy.numPages }, (_, i) => ({
             key: uid('p'),
             originalIndex: i,
             addedRotation: 0,
@@ -131,7 +156,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
         setLoading(false);
 
         // Render thumbnails & extract text lazily in background
-        for (let i = 1; i <= Math.min(proxy.numPages, 40); i++) {
+        for (let i = 1; i <= proxy.numPages; i++) {
           if (cancelled) break;
           try {
             const url = await renderPdfPageToDataUrl(proxy, i, {
@@ -149,6 +174,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
       } catch (e) {
         if (!cancelled) {
           setLoading(false);
+          setLoadError((e as Error).message);
           onToast('error', 'Could not open PDF', (e as Error).message);
         }
       }
@@ -196,38 +222,74 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
     };
   }, [pdfProxy, currentEntry, zoom]);
 
-  const commitAnnotations = useCallback(
-    (next: PdfAnnotation[]) => {
-      setHistory((h) => [...h.slice(-40), annotations]);
-      setFuture([]);
-      setAnnotations(next);
-      onChange({ dirty: true, updatedAt: Date.now() });
+  /** Stores the current state as an undo step and marks the document as changed */
+  const recordUndoStep = useCallback(() => {
+    const before = currentRef.current;
+    setHistory((h) => [...h.slice(-40), before]);
+    setFuture([]);
+    onChangeRef.current({ dirty: true, updatedAt: Date.now() });
+  }, []);
+
+  const applyEdit = useCallback(
+    (edit: (now: PdfEditorSnapshot) => Partial<PdfEditorSnapshot>) => {
+      recordUndoStep();
+      const next = { ...currentRef.current, ...edit(currentRef.current) };
+      currentRef.current = next;
+      setPages(next.pages);
+      setAnnotations(next.annotations);
     },
-    [annotations, onChange],
+    [recordUndoStep],
   );
+
+  const addAnnotation = useCallback(
+    (ann: PdfAnnotation) => applyEdit((now) => ({ annotations: [...now.annotations, ann] })),
+    [applyEdit],
+  );
+
+  const restore = (snapshot: PdfEditorSnapshot) => {
+    setPages(snapshot.pages);
+    setAnnotations(snapshot.annotations);
+    setActivePage((p) => Math.min(p, snapshot.pages.length - 1));
+    setSelectedAnnId(null);
+    setEditingTextId(null);
+    onChangeRef.current({ dirty: true, updatedAt: Date.now() });
+  };
 
   const handleUndo = () => {
     if (history.length === 0) return;
-    const prev = history[history.length - 1];
-    setHistory((h) => h.slice(0, -1));
-    setFuture((f) => [annotations, ...f]);
-    setAnnotations(prev);
+    setHistory(history.slice(0, -1));
+    setFuture([currentRef.current, ...future]);
+    restore(history[history.length - 1]);
   };
 
   const handleRedo = () => {
     if (future.length === 0) return;
-    const next = future[0];
-    setFuture((f) => f.slice(1));
-    setHistory((h) => [...h, annotations]);
-    setAnnotations(next);
+    setFuture(future.slice(1));
+    setHistory([...history, currentRef.current]);
+    restore(future[0]);
+  };
+
+  const editText = (id: string, text: string) => {
+    if (textUndoRef.current !== id) {
+      recordUndoStep();
+      textUndoRef.current = id;
+    }
+    setAnnotations((prev) =>
+      prev.map((a) => (a.id === id && (a.type === 'text' || a.type === 'note') ? { ...a, text } : a)),
+    );
+  };
+
+  const stopEditingText = () => {
+    textUndoRef.current = null;
+    setEditingTextId(null);
   };
 
   const deleteSelected = useCallback(() => {
     if (!selectedAnnId) return;
-    commitAnnotations(annotations.filter((a) => a.id !== selectedAnnId));
+    applyEdit((now) => ({ annotations: now.annotations.filter((a) => a.id !== selectedAnnId) }));
     setSelectedAnnId(null);
     setEditingTextId(null);
-  }, [selectedAnnId, annotations, commitAnnotations]);
+  }, [selectedAnnId, applyEdit]);
 
   // Keyboard shortcuts inside editor
   useEffect(() => {
@@ -314,7 +376,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
         opacity: 1,
         bgColor: whiteoutBg ? '#ffffff' : undefined,
       };
-      commitAnnotations([...annotations, ann]);
+      addAnnotation(ann);
       setSelectedAnnId(id);
       setEditingTextId(id);
       setTool('select');
@@ -333,7 +395,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
         color: '#facc15',
         opacity: 0.96,
       };
-      commitAnnotations([...annotations, ann]);
+      addAnnotation(ann);
       setSelectedAnnId(id);
       setEditingTextId(id);
       setTool('select');
@@ -378,6 +440,11 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
       const d = dragRef.current;
       const dx = pt.x - d.startX;
       const dy = pt.y - d.startY;
+      if (!d.moved) {
+        if (Math.hypot(dx, dy) < 0.003) return;
+        d.moved = true;
+        recordUndoStep();
+      }
       setAnnotations((prev) =>
         prev.map((a) => {
           if (a.id !== d.id) return a;
@@ -404,14 +471,17 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
 
   const handleOverlayPointerUp = () => {
     if (dragRef.current) {
+      const { moved } = dragRef.current;
       dragRef.current = null;
-      onChange({ dirty: true, updatedAt: Date.now() });
+      if (moved) {
+        onChange({ pdfState: { ...currentRef.current, history, future, activePage, zoom }, dirty: true, updatedAt: Date.now() });
+      }
       return;
     }
     if (!draftAnn) return;
 
     if (draftAnn.type === 'draw' || draftAnn.type === 'highlight') {
-      if (draftAnn.points.length > 1) commitAnnotations([...annotations, draftAnn]);
+      if (draftAnn.points.length > 1) addAnnotation(draftAnn);
     } else if (draftAnn.type === 'rect' || draftAnn.type === 'ellipse') {
       const norm = {
         ...draftAnn,
@@ -420,9 +490,9 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
         w: Math.abs(draftAnn.w),
         h: Math.abs(draftAnn.h),
       };
-      if (norm.w > 0.01 && norm.h > 0.01) commitAnnotations([...annotations, norm]);
+      if (norm.w > 0.01 && norm.h > 0.01) addAnnotation(norm);
     } else if (draftAnn.type === 'arrow') {
-      if (Math.hypot(draftAnn.w, draftAnn.h) > 0.015) commitAnnotations([...annotations, draftAnn]);
+      if (Math.hypot(draftAnn.w, draftAnn.h) > 0.015) addAnnotation(draftAnn);
     }
     setDraftAnn(null);
   };
@@ -438,39 +508,44 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
         const w = 0.25;
         const h = Math.min(0.4, (w / aspect) * (pageDims.w / Math.max(1, pageDims.h)));
         const id = uid('img');
-        commitAnnotations([
-          ...annotations,
-          { id, type: 'image', pageIndex: activePage, x: 0.35, y: 0.35, w, h, color: '#000', opacity: 1, dataUrl },
-        ]);
+        addAnnotation({ id, type: 'image', pageIndex: activePage, x: 0.35, y: 0.35, w, h, color: '#000', opacity: 1, dataUrl });
         setSelectedAnnId(id);
         setTool('select');
       };
+      img.onerror = () => onToast('error', 'Could not read this image', file.name);
       img.src = dataUrl;
     };
     reader.readAsDataURL(file);
   };
 
   // Signature pad helpers
+  /** Pointer position in canvas pixels: the pad is usually shown at a different size than it is drawn */
+  const sigPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const c = e.currentTarget;
+    const r = c.getBoundingClientRect();
+    return { x: ((e.clientX - r.left) * c.width) / r.width, y: ((e.clientY - r.top) * c.height) / r.height };
+  };
+
   const startSig = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const c = sigCanvasRef.current;
     if (!c) return;
     const ctx = c.getContext('2d')!;
-    const r = c.getBoundingClientRect();
+    const pt = sigPoint(e);
     sigDrawingRef.current = true;
     ctx.beginPath();
     ctx.strokeStyle = '#0f172a';
     ctx.lineWidth = 3;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    ctx.moveTo(e.clientX - r.left, e.clientY - r.top);
+    ctx.moveTo(pt.x, pt.y);
   };
 
   const moveSig = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!sigDrawingRef.current || !sigCanvasRef.current) return;
     const c = sigCanvasRef.current;
     const ctx = c.getContext('2d')!;
-    const r = c.getBoundingClientRect();
-    ctx.lineTo(e.clientX - r.left, e.clientY - r.top);
+    const pt = sigPoint(e);
+    ctx.lineTo(pt.x, pt.y);
     ctx.stroke();
   };
 
@@ -487,44 +562,50 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
   const insertSig = () => {
     const c = sigCanvasRef.current;
     if (!c) return;
+    const pixels = c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data;
+    if (!pixels.some((v, i) => i % 4 === 3 && v > 0)) {
+      onToast('warning', 'Draw your signature first');
+      return;
+    }
     const dataUrl = c.toDataURL('image/png');
     const id = uid('sig');
-    commitAnnotations([
-      ...annotations,
-      { id, type: 'image', pageIndex: activePage, x: 0.36, y: 0.68, w: 0.28, h: 0.1, color: '#000', opacity: 1, dataUrl },
-    ]);
+    addAnnotation({ id, type: 'image', pageIndex: activePage, x: 0.36, y: 0.68, w: 0.28, h: 0.1, color: '#000', opacity: 1, dataUrl });
     setSelectedAnnId(id);
     setShowSigModal(false);
     setTool('select');
   };
 
   // Page management
-  const rotateActivePage = (idx = activePage) => {
-    setPages((prev) =>
-      prev.map((p, i) => (i === idx ? { ...p, addedRotation: (p.addedRotation + 90) % 360 } : p)),
-    );
-    onChange({ dirty: true });
+  const rotateActivePage = async (idx = activePage) => {
+    const entry = pages[idx];
+    if (!pdfProxy || !entry) return;
+    const page = await pdfProxy.getPage(entry.originalIndex + 1);
+    const { width, height } = page.getViewport({ scale: 1, rotation: (page.rotate + entry.addedRotation) % 360 });
+    applyEdit((now) => ({
+      pages: now.pages.map((p, i) => (i === idx ? { ...p, addedRotation: (p.addedRotation + 90) % 360 } : p)),
+      annotations: now.annotations.map((a) => (a.pageIndex === idx ? rotateAnnotation(a, width, height) : a)),
+    }));
   };
 
   const movePageOrder = (from: number, to: number) => {
     if (to < 0 || to >= pages.length) return;
-    setPages((prev) => {
-      const next = [...prev];
+    applyEdit((now) => {
+      const next = [...now.pages];
       const [m] = next.splice(from, 1);
       next.splice(to, 0, m);
-      return next;
+      return {
+        pages: next,
+        // Re-index annotations following page swap
+        annotations: now.annotations.map((a) => {
+          if (a.pageIndex === from) return { ...a, pageIndex: to };
+          if (from < to && a.pageIndex > from && a.pageIndex <= to) return { ...a, pageIndex: a.pageIndex - 1 };
+          if (to < from && a.pageIndex >= to && a.pageIndex < from) return { ...a, pageIndex: a.pageIndex + 1 };
+          return a;
+        }),
+      };
     });
-    // Re-index annotations following page swap
-    setAnnotations((prev) =>
-      prev.map((a) => {
-        if (a.pageIndex === from) return { ...a, pageIndex: to };
-        if (from < to && a.pageIndex > from && a.pageIndex <= to) return { ...a, pageIndex: a.pageIndex - 1 };
-        if (to < from && a.pageIndex >= to && a.pageIndex < from) return { ...a, pageIndex: a.pageIndex + 1 };
-        return a;
-      }),
-    );
     setActivePage(to);
-    onChange({ dirty: true });
+    setSearchHits([]);
   };
 
   const deletePage = (idx: number) => {
@@ -532,14 +613,15 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
       onToast('warning', 'A PDF must have at least 1 page');
       return;
     }
-    setPages((prev) => prev.filter((_, i) => i !== idx));
-    setAnnotations((prev) =>
-      prev
+    applyEdit((now) => ({
+      pages: now.pages.filter((_, i) => i !== idx),
+      annotations: now.annotations
         .filter((a) => a.pageIndex !== idx)
         .map((a) => (a.pageIndex > idx ? { ...a, pageIndex: a.pageIndex - 1 } : a)),
-    );
-    setActivePage((p) => Math.min(p, pages.length - 2));
-    onChange({ dirty: true });
+    }));
+    // Stay on the page the user was looking at
+    setActivePage((p) => Math.min(p > idx ? p - 1 : p, pages.length - 2));
+    setSearchHits([]);
   };
 
   // Save real flattened PDF
@@ -562,6 +644,17 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
       setSaving(false);
     }
   };
+
+  if (loadError) {
+    return (
+      <div className="flex h-full items-center justify-center p-8">
+        <div className="panel max-w-md p-6 text-center">
+          <div className="text-sm font-semibold text-ink">Could not open this PDF</div>
+          <p className="mt-1.5 text-xs text-ink-secondary">{loadError}</p>
+        </div>
+      </div>
+    );
+  }
 
   const pageAnns = annotations.filter((a) => a.pageIndex === activePage);
   const svgAnns = draftAnn ? [...pageAnns, draftAnn] : pageAnns;
@@ -716,7 +809,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
             </button>
           </div>
 
-          <button onClick={() => rotateActivePage()} className="toolbar-btn h-7 min-w-[1.75rem]" title="Rotate current page 90°">
+          <button onClick={() => void rotateActivePage()} className="toolbar-btn h-7 min-w-[1.75rem]" title="Rotate current page 90°">
             <RotateCw className="h-3.5 w-3.5" />
           </button>
           <button
@@ -843,7 +936,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          rotateActivePage(idx);
+                          void rotateActivePage(idx);
                         }}
                         className="rounded p-0.5 text-ink-muted hover:bg-subtle"
                         title="Rotate"
@@ -899,6 +992,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
                 onPointerMove={handleOverlayPointerMove}
                 onPointerUp={handleOverlayPointerUp}
                 style={{ touchAction: tool === 'select' ? 'auto' : 'none' }}
+                onPointerCancel={handleOverlayPointerUp}
                 className={`absolute inset-0 ${
                   tool === 'select' ? 'cursor-default' : tool === 'text' ? 'cursor-text' : 'cursor-crosshair'
                 }`}
@@ -1066,12 +1160,8 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
                             autoFocus
                             value={ann.text}
                             rows={Math.max(1, ann.text.split('\n').length)}
-                            onChange={(e) =>
-                              setAnnotations((prev) =>
-                                prev.map((a) => (a.id === ann.id ? { ...a, text: e.target.value } : a)),
-                              )
-                            }
-                            onBlur={() => setEditingTextId(null)}
+                            onChange={(e) => editText(ann.id, e.target.value)}
+                            onBlur={stopEditingText}
                             className="min-w-[80px] resize bg-transparent focus:outline-none"
                             style={{ color: ann.color, fontSize: 'inherit' }}
                           />
@@ -1113,12 +1203,8 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
                             autoFocus
                             value={ann.text}
                             rows={3}
-                            onChange={(e) =>
-                              setAnnotations((prev) =>
-                                prev.map((a) => (a.id === ann.id ? { ...a, text: e.target.value } : a)),
-                              )
-                            }
-                            onBlur={() => setEditingTextId(null)}
+                            onChange={(e) => editText(ann.id, e.target.value)}
+                            onBlur={stopEditingText}
                             className="w-36 resize bg-transparent text-xs focus:outline-none"
                           />
                         ) : (

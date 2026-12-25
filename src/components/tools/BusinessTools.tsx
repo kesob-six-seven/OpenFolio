@@ -4,7 +4,8 @@ import { ArrowLeft, Download, Plus, Trash2, Printer, Loader2 } from 'lucide-reac
 import type { ToolDefinition } from '../../data/toolsCatalog';
 import { compressPdf } from '../../lib/pdfTools';
 import { splitPdfBySize } from '../../lib/pdfAdvanced';
-import { downloadBlob, downloadBytes, fileToUint8Array, formatBytes, stripExtension, uid } from '../../lib/format';
+import { drawTextLine, measureText, wrapText } from '../../lib/pdfText';
+import { downloadBlob, downloadBytes, fileToUint8Array, formatBytes, sanitizeFilename, stripExtension, uid } from '../../lib/format';
 import { DropZone } from '../ui/DropZone';
 import { ToolIcon } from './ToolIcon';
 
@@ -66,66 +67,103 @@ export const BusinessTools: React.FC<BusinessToolsProps> = ({ tool, onBack, onTo
     setBusy(true);
     try {
       const doc = await PDFDocument.create();
-      const page = doc.addPage([595.28, 841.89]);
       const bold = await doc.embedFont(StandardFonts.HelveticaBold);
       const reg = await doc.embedFont(StandardFonts.Helvetica);
+      const [pageW, pageH, left, right, bottom] = [595.28, 841.89, 42, 553, 60];
+      const teal = rgb(0.06, 0.46, 0.43);
+      const grey = rgb(0.45, 0.45, 0.5);
+      let page = doc.addPage([pageW, pageH]);
+      const text = (value: string, x: number, y: number, size = 9.5, font = reg, color = rgb(0, 0, 0)) =>
+        drawTextLine(page, value, { x, y, size, font, color });
+      const textRight = (value: string, x: number, y: number, size = 9.5, font = reg, color = rgb(0, 0, 0)) =>
+        text(value, x - measureText(font, value, size), y, size, font, color);
+      const money = (n: number) => n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-      page.drawRectangle({ x: 0, y: 780, width: 595.28, height: 62, color: rgb(0.06, 0.46, 0.43) });
-      page.drawText('TAX INVOICE (GST)', { x: 42, y: 804, size: 18, font: bold, color: rgb(1, 1, 1) });
-      page.drawText(`#${inv.invoiceNo}  |  Date: ${inv.date}`, { x: 360, y: 806, size: 10, font: reg, color: rgb(0.9, 1, 0.98) });
+      page.drawRectangle({ x: 0, y: 780, width: pageW, height: 62, color: teal });
+      await text('TAX INVOICE (GST)', left, 804, 18, bold, rgb(1, 1, 1));
+      await textRight(`#${inv.invoiceNo}  |  Date: ${inv.date}`, right, 806, 10, reg, rgb(0.9, 1, 0.98));
 
-      page.drawText('FROM:', { x: 42, y: 748, size: 9, font: bold, color: rgb(0.45, 0.45, 0.5) });
-      page.drawText(inv.sellerName, { x: 42, y: 733, size: 12, font: bold });
-      page.drawText(`GSTIN: ${inv.sellerGstin}`, { x: 42, y: 718, size: 9.5, font: reg });
-      page.drawText(inv.sellerAddr, { x: 42, y: 704, size: 9.5, font: reg });
+      const party = async (label: string, x: number, name: string, gstin: string, addr: string) => {
+        let y = 748;
+        await text(label, x, y, 9, bold, grey);
+        y -= 15;
+        for (const line of wrapText(name, bold, 12, 230)) { await text(line, x, y, 12, bold); y -= 15; }
+        if (gstin.trim()) { await text(`GSTIN: ${gstin}`, x, y); y -= 14; }
+        for (const line of wrapText(addr, reg, 9.5, 230)) { await text(line, x, y); y -= 13; }
+        return y;
+      };
+      let y = Math.min(
+        await party('FROM:', left, inv.sellerName, inv.sellerGstin, inv.sellerAddr),
+        await party('BILL TO:', 320, inv.buyerName, inv.buyerGstin, inv.buyerAddr),
+      ) - 24;
 
-      page.drawText('BILL TO:', { x: 320, y: 748, size: 9, font: bold, color: rgb(0.45, 0.45, 0.5) });
-      page.drawText(inv.buyerName, { x: 320, y: 733, size: 12, font: bold });
-      page.drawText(`GSTIN: ${inv.buyerGstin}`, { x: 320, y: 718, size: 9.5, font: reg });
-      page.drawText(inv.buyerAddr, { x: 320, y: 704, size: 9.5, font: reg });
+      // Right edges of the number columns
+      const col = { hsn: 262, qty: 352, rate: 420, gst: 462, amount: right - 6 };
+      const tableHead = async () => {
+        page.drawRectangle({ x: left, y: y - 6, width: right - left, height: 22, color: rgb(0.94, 0.94, 0.95) });
+        await text('Description', 48, y, 9, bold);
+        await text('HSN/SAC', col.hsn, y, 9, bold);
+        await textRight('Qty', col.qty, y, 9, bold);
+        await textRight('Rate', col.rate, y, 9, bold);
+        await textRight('GST%', col.gst, y, 9, bold);
+        await textRight('Amount', col.amount, y, 9, bold);
+        y -= 24;
+      };
+      const newPage = () => {
+        page = doc.addPage([pageW, pageH]);
+        y = pageH - 60;
+      };
 
-      let y = 660;
-      page.drawRectangle({ x: 42, y: y - 6, width: 511, height: 22, color: rgb(0.94, 0.94, 0.95) });
-      page.drawText('Description', { x: 48, y, size: 9, font: bold });
-      page.drawText('HSN/SAC', { x: 248, y, size: 9, font: bold });
-      page.drawText('Qty', { x: 318, y, size: 9, font: bold });
-      page.drawText('Rate', { x: 360, y, size: 9, font: bold });
-      page.drawText('GST%', { x: 425, y, size: 9, font: bold });
-      page.drawText('Amount', { x: 485, y, size: 9, font: bold });
-      y -= 24;
-
+      await tableHead();
       for (const it of items) {
-        const lineAmt = it.qty * it.rate;
-        page.drawText(it.desc.slice(0, 34), { x: 48, y, size: 9.5, font: reg });
-        page.drawText(it.hsn, { x: 248, y, size: 9.5, font: reg });
-        page.drawText(String(it.qty), { x: 318, y, size: 9.5, font: reg });
-        page.drawText(it.rate.toFixed(2), { x: 360, y, size: 9.5, font: reg });
-        page.drawText(`${it.gstPct}%`, { x: 425, y, size: 9.5, font: reg });
-        page.drawText(lineAmt.toFixed(2), { x: 485, y, size: 9.5, font: reg });
-        y -= 20;
+        const descLines = wrapText(it.desc, reg, 9.5, 205);
+        const hsnLines = wrapText(it.hsn, reg, 9.5, 56);
+        const rows = Math.max(1, descLines.length, hsnLines.length);
+        if (y - (Math.min(rows, 40) - 1) * 12 < bottom) { newPage(); await tableHead(); }
+        await textRight(String(it.qty), col.qty, y);
+        await textRight(money(it.rate), col.rate, y);
+        await textRight(`${it.gstPct}%`, col.gst, y);
+        await textRight(money(it.qty * it.rate), col.amount, y);
+        for (let i = 0; i < rows; i++) {
+          if (y < bottom) { newPage(); await tableHead(); }
+          await text(descLines[i] ?? '', 48, y);
+          await text(hsnLines[i] ?? '', col.hsn, y);
+          y -= 12;
+        }
+        y -= 8;
       }
 
-      y -= 14;
-      page.drawLine({ start: { x: 330, y: y + 10 }, end: { x: 553, y: y + 10 }, thickness: 1, color: rgb(0.85, 0.85, 0.88) });
-      page.drawText('Subtotal:', { x: 350, y: y - 6, size: 10, font: reg });
-      page.drawText(`Rs. ${subtotal.toFixed(2)}`, { x: 465, y: y - 6, size: 10, font: reg });
-      if (inv.interState) {
-        page.drawText('IGST:', { x: 350, y: y - 24, size: 10, font: reg });
-        page.drawText(`Rs. ${totalTax.toFixed(2)}`, { x: 465, y: y - 24, size: 10, font: reg });
-      } else {
-        page.drawText('CGST:', { x: 350, y: y - 24, size: 10, font: reg });
-        page.drawText(`Rs. ${(totalTax / 2).toFixed(2)}`, { x: 465, y: y - 24, size: 10, font: reg });
-        page.drawText('SGST:', { x: 350, y: y - 40, size: 10, font: reg });
-        page.drawText(`Rs. ${(totalTax / 2).toFixed(2)}`, { x: 465, y: y - 40, size: 10, font: reg });
+      const taxes: [string, number][] = inv.interState
+        ? [['IGST:', totalTax]]
+        : [['CGST:', totalTax / 2], ['SGST:', totalTax / 2]];
+      const noteLines = wrapText(inv.notes, reg, 9, right - left).filter(Boolean);
+      if (y - 70 - taxes.length * 16 < bottom) newPage();
+      y -= 4;
+      page.drawLine({ start: { x: 330, y }, end: { x: right, y }, thickness: 1, color: rgb(0.85, 0.85, 0.88) });
+      y -= 16;
+      for (const [label, value] of [['Subtotal:', subtotal] as [string, number], ...taxes]) {
+        await text(label, 350, y, 10);
+        await textRight(`Rs. ${money(value)}`, col.amount, y, 10);
+        y -= 16;
       }
-      const gy = inv.interState ? y - 48 : y - 64;
-      page.drawRectangle({ x: 340, y: gy - 8, width: 213, height: 26, color: rgb(0.06, 0.46, 0.43) });
-      page.drawText('GRAND TOTAL:', { x: 350, y: gy, size: 10.5, font: bold, color: rgb(1, 1, 1) });
-      page.drawText(`Rs. ${grandTotal.toFixed(2)}`, { x: 462, y: gy, size: 10.5, font: bold, color: rgb(1, 1, 1) });
-      page.drawText(inv.notes.replace(/[^\x20-\x7E]/g, ' '), { x: 42, y: 48, size: 9, font: reg, color: rgb(0.45, 0.45, 0.5) });
+      y -= 8;
+      page.drawRectangle({ x: 340, y: y - 8, width: right - 340, height: 26, color: teal });
+      await text('GRAND TOTAL:', 350, y, 10.5, bold, rgb(1, 1, 1));
+      await textRight(`Rs. ${money(grandTotal)}`, col.amount, y, 10.5, bold, rgb(1, 1, 1));
 
-      downloadBytes(await doc.save({ useObjectStreams: true }), `${inv.invoiceNo}.pdf`, 'application/pdf');
+      // Notes at the foot of the last page
+      let notesY = 36 + noteLines.length * 12;
+      if (noteLines.length > 0 && y - 24 < notesY) { newPage(); notesY = y; }
+      for (const line of noteLines) {
+        if (notesY < 36) { newPage(); notesY = y; }
+        await text(line, left, notesY, 9, reg, grey);
+        notesY -= 12;
+      }
+
+      downloadBytes(await doc.save({ useObjectStreams: true }), `${sanitizeFilename(inv.invoiceNo)}.pdf`, 'application/pdf');
       onToast('success', 'GST Invoice PDF downloaded!');
+    } catch (e) {
+      onToast('error', 'Could not create invoice', (e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -158,31 +196,46 @@ export const BusinessTools: React.FC<BusinessToolsProps> = ({ tool, onBack, onTo
     try {
       const doc = await PDFDocument.create();
       const width = 226; // 80mm thermal roll width in pt
-      const height = Math.max(240, 175 + cartLines.length * 18);
-      const page = doc.addPage([width, height]);
       const bold = await doc.embedFont(StandardFonts.CourierBold);
       const reg = await doc.embedFont(StandardFonts.Courier);
+      const title = wrapText(shopName, bold, 10.5, width - 28);
+      const rows = cartLines.map((l) => ({
+        name: wrapText(`${l.name} x${l.qty}`, reg, 8.5, 122),
+        price: `Rs.${(l.price * l.qty).toFixed(2)}`,
+      }));
+      const height = 145 + title.length * 13 + rows.reduce((sum, r) => sum + r.name.length * 11 + 5, 0);
+      const page = doc.addPage([width, height]);
+      const right = (text: string, y: number, size: number, font = reg) =>
+        page.drawText(text, { x: width - 14 - font.widthOfTextAtSize(text, size), y, size, font });
+      const rule = (y: number) =>
+        page.drawLine({ start: { x: 14, y }, end: { x: width - 14, y }, thickness: 0.7, dashArray: [2, 2], color: rgb(0.5, 0.5, 0.5) });
       let y = height - 24;
-      const safe = (s: string) => s.replace(/[^\x20-\x7E]/g, ' ');
-      page.drawText(safe(shopName).slice(0, 26), { x: 14, y, size: 10.5, font: bold });
-      y -= 13;
-      page.drawText(new Date().toLocaleString(), { x: 14, y, size: 7.5, font: reg, color: rgb(0.4, 0.4, 0.4) });
-      y -= 12;
-      page.drawLine({ start: { x: 14, y }, end: { x: width - 14, y }, thickness: 0.7, dashArray: [2, 2], color: rgb(0.5, 0.5, 0.5) });
-      y -= 14;
-      for (const l of cartLines) {
-        page.drawText(`${safe(l.name).slice(0, 16)} x${l.qty}`, { x: 14, y, size: 8.5, font: reg });
-        page.drawText(`Rs.${(l.price * l.qty).toFixed(2)}`, { x: width - 72, y, size: 8.5, font: reg });
-        y -= 16;
+      for (const line of title) {
+        await drawTextLine(page, line, { x: 14, y, size: 10.5, font: bold });
+        y -= 13;
       }
-      page.drawLine({ start: { x: 14, y: y + 4 }, end: { x: width - 14, y: y + 4 }, thickness: 0.7, dashArray: [2, 2], color: rgb(0.5, 0.5, 0.5) });
+      await drawTextLine(page, new Date().toLocaleString(), { x: 14, y, size: 7.5, font: reg, color: rgb(0.4, 0.4, 0.4) });
       y -= 12;
-      page.drawText(`Subtotal: Rs.${posSub.toFixed(2)}`, { x: 14, y, size: 8.5, font: reg }); y -= 13;
-      page.drawText(`GST:      Rs.${posTax.toFixed(2)}`, { x: 14, y, size: 8.5, font: reg }); y -= 15;
-      page.drawText(`TOTAL:    Rs.${(posSub + posTax).toFixed(2)}`, { x: 14, y, size: 10, font: bold }); y -= 14;
+      rule(y);
+      y -= 14;
+      for (const r of rows) {
+        right(r.price, y, 8.5);
+        for (const line of r.name) {
+          await drawTextLine(page, line, { x: 14, y, size: 8.5, font: reg });
+          y -= 11;
+        }
+        y -= 5;
+      }
+      rule(y + 4);
+      y -= 12;
+      page.drawText('Subtotal:', { x: 14, y, size: 8.5, font: reg }); right(`Rs.${posSub.toFixed(2)}`, y, 8.5); y -= 13;
+      page.drawText('GST:', { x: 14, y, size: 8.5, font: reg }); right(`Rs.${posTax.toFixed(2)}`, y, 8.5); y -= 15;
+      page.drawText('TOTAL:', { x: 14, y, size: 10, font: bold }); right(`Rs.${(posSub + posTax).toFixed(2)}`, y, 10, bold); y -= 14;
       page.drawText(`Paid via: ${paymentMode}`, { x: 14, y, size: 8, font: reg, color: rgb(0.35, 0.35, 0.35) });
       downloadBytes(await doc.save({ useObjectStreams: true }), `receipt_${Date.now()}.pdf`, 'application/pdf');
       onToast('success', 'Downloaded thermal receipt PDF');
+    } catch (e) {
+      onToast('error', 'Could not create receipt', (e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -331,8 +384,9 @@ export const BusinessTools: React.FC<BusinessToolsProps> = ({ tool, onBack, onTo
               <input type="number" value={newProd.price} onChange={(e) => setNewProd({ ...newProd, price: e.target.value })} placeholder="Price" className="input-field w-24 py-1.5" />
               <button
                 onClick={() => {
-                  if (!newProd.name || !newProd.price) return;
-                  saveCatalog([...catalog, { id: uid('p'), name: newProd.name, price: parseFloat(newProd.price), gstPct: parseFloat(newProd.gstPct) || 5 }]);
+                  const price = parseFloat(newProd.price);
+                  if (!newProd.name.trim() || !(price >= 0)) { onToast('warning', 'Enter an item name and a price'); return; }
+                  saveCatalog([...catalog, { id: uid('p'), name: newProd.name, price, gstPct: parseFloat(newProd.gstPct) || 5 }]);
                   setNewProd({ name: '', price: '', gstPct: '5' });
                 }}
                 className="btn-secondary py-1.5 text-xs"

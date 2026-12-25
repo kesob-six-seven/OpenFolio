@@ -35,6 +35,20 @@ export function sanitizeFilename(name: string): string {
   return name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || 'document';
 }
 
+/** Returns `name`, or "name (2).ext" when the name is already taken (upper/lower case is ignored). */
+export function uniqueName(used: Set<string>, name: string): string {
+  const base = stripExtension(name);
+  const ext = name.slice(base.length);
+  let candidate = name;
+  for (let n = 2; used.has(candidate.toLowerCase()); n++) candidate = `${base} (${n})${ext}`;
+  used.add(candidate.toLowerCase());
+  return candidate;
+}
+
+export function escapeHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
 export function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -91,4 +105,23 @@ export function countWords(text: string): number {
   const trimmed = text.trim();
   if (!trimmed) return 0;
   return trimmed.split(/\s+/).length;
+}
+
+/** Decodes an image, or reports which file is broken instead of waiting forever */
+export function loadImage(src: string, label = 'image'): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(`Could not read ${label}.`));
+    img.src = src;
+  });
+}
+
+export function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+    reader.readAsDataURL(file);
+  });
 }

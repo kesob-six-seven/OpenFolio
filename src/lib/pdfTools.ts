@@ -1,8 +1,10 @@
-import { PDFDocument, StandardFonts, rgb, degrees, LineCapStyle } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb, degrees, LineCapStyle, LineJoinStyle, popGraphicsState, pushGraphicsState, setLineJoin, type PDFImage } from 'pdf-lib';
 import JSZip from 'jszip';
 import type { PdfAnnotation, PdfPageSpec } from '../types';
 import { hexToRgbNorm } from './format';
 import { loadPdfDocument, renderPdfPageToCanvas } from './pdfEngine';
+import { openPdf } from './pdfLoad';
+import { drawTextLine, drawUpright, measureText, wrapText } from './pdfText';
 
 export interface ImagePdfItem {
   id: string;
@@ -261,7 +263,7 @@ export async function compressPdf(
   onProgress?: (current: number, total: number) => void,
 ): Promise<CompressPdfResult> {
   if (options.mode === 'structural') {
-    const srcDoc = await PDFDocument.load(inputBytes, { ignoreEncryption: true });
+    const srcDoc = await openPdf(inputBytes);
     const pageCount = srcDoc.getPageCount();
     onProgress?.(1, 2);
 
@@ -353,7 +355,7 @@ export async function mergeAndOrganizePdf(
 
   const loaded = new Map<string, PDFDocument>();
   for (const [id, bytes] of sources.entries()) {
-    loaded.set(id, await PDFDocument.load(bytes, { ignoreEncryption: true }));
+    loaded.set(id, await openPdf(bytes));
   }
 
   const out = await PDFDocument.create();
@@ -376,58 +378,41 @@ export async function mergeAndOrganizePdf(
   return out.save({ useObjectStreams: true });
 }
 
+/**
+ * Parses "1-3, 5, 8-" into sorted page numbers. Anything that does not make sense is reported,
+ * because silently ignoring it would act on the wrong pages.
+ */
 export function parsePageRange(input: string, maxPages: number): number[] {
   const result = new Set<number>();
-  const parts = input.split(',').map((s) => s.trim()).filter(Boolean);
+  const parts = input.split(/[,;]/).map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 0) throw new Error('Enter at least one page number, e.g. 1-3, 5.');
   for (const part of parts) {
-    if (part.includes('-')) {
-      const [aStr, bStr] = part.split('-').map((s) => s.trim());
-      const a = Math.max(1, parseInt(aStr, 10));
-      const b = Math.min(maxPages, parseInt(bStr, 10));
-      if (!Number.isNaN(a) && !Number.isNaN(b) && a <= b) {
-        for (let i = a; i <= b; i++) result.add(i);
-      }
-    } else {
-      const n = parseInt(part, 10);
-      if (!Number.isNaN(n) && n >= 1 && n <= maxPages) result.add(n);
+    const m = part.match(/^(\d+)(?:\s*([-–—])\s*(\d*))?$/);
+    if (!m) throw new Error(`"${part}" is not a valid page or range. Use e.g. 1-3, 5.`);
+    const a = parseInt(m[1], 10);
+    const b = m[2] ? (m[3] ? parseInt(m[3], 10) : Math.max(a, maxPages)) : a;
+    const [from, to] = [Math.min(a, b), Math.max(a, b)];
+    if (from < 1 || to > maxPages) {
+      throw new Error(`"${part}" is outside this document, which has ${maxPages} page${maxPages === 1 ? '' : 's'}.`);
     }
+    for (let i = from; i <= to; i++) result.add(i);
   }
   return Array.from(result).sort((a, b) => a - b);
 }
 
-/** Replace characters unsupported by pdf-lib's built-in WinAnsi standard fonts */
-function toWinAnsiSafe(text: string): string {
-  const map: Record<string, string> = {
-    '→': '->',
-    '←': '<-',
-    '↔': '<->',
-    '↑': '^',
-    '↓': 'v',
-    '✓': '[x]',
-    '✔': '[x]',
-    '✗': '[ ]',
-    '✘': '[ ]',
-    '≥': '>=',
-    '≤': '<=',
-    '≠': '!=',
-    '×': 'x',
-    '÷': '/',
-    '\t': '    ',
-  };
-  let out = '';
-  for (const ch of text) {
-    if (map[ch]) {
-      out += map[ch];
-      continue;
-    }
-    const code = ch.codePointAt(0) ?? 32;
-    if (code === 10 || code === 13 || (code >= 32 && code <= 255) || [0x2013, 0x2014, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2026].includes(code)) {
-      out += ch;
-    } else {
-      out += '?';
-    }
-  }
-  return out;
+/** Embeds any picture the browser can show (PNG, JPEG, WebP, GIF, SVG…), honouring camera orientation. */
+export async function embedAnyImage(doc: PDFDocument, dataUrl: string): Promise<PDFImage> {
+  const img = await loadHtmlImage(dataUrl);
+  const natW = img.naturalWidth || 300;
+  const natH = img.naturalHeight || 150;
+  const scale = Math.min(1, 3200 / Math.max(natW, natH));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(natW * scale));
+  canvas.height = Math.max(1, Math.round(natH * scale));
+  canvas.getContext('2d')!.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return dataUrl.startsWith('data:image/jpeg')
+    ? doc.embedJpg(await canvasToBytes(canvas, 'image/jpeg', 0.92))
+    : doc.embedPng(await canvasToBytes(canvas, 'image/png'));
 }
 
 /**
@@ -440,7 +425,7 @@ export async function exportAnnotatedPdf(
 ): Promise<Uint8Array> {
   if (pageOrder.length === 0) throw new Error('Cannot save a PDF with zero pages.');
 
-  const src = await PDFDocument.load(sourceBytes, { ignoreEncryption: true });
+  const src = await openPdf(sourceBytes);
   const out = await PDFDocument.create();
   out.setCreator('OpenFolio');
   out.setProducer('OpenFolio');
@@ -459,193 +444,115 @@ export async function exportAnnotatedPdf(
     const pageAnns = annotations.filter((a) => a.pageIndex === i);
     if (pageAnns.length === 0) continue;
 
-    // Map normalized screen coordinates (origin top-left on the rotated displayed page)
-    // to PDF coordinates (origin bottom-left on unrotated mediaBox, taking rotation into account).
-    const { width: rawW, height: rawH } = page.getSize();
-    const isSwapped = totalRot === 90 || totalRot === 270;
-    const dispW = isSwapped ? rawH : rawW;
-    const dispH = isSwapped ? rawW : rawH;
-    const scaleRef = dispW / 612;
+    // Draw in displayed coordinates (origin bottom-left of the page as shown), so rotation and
+    // crop boxes need no special handling below.
+    await drawUpright(page, async ({ width: dispW, height: dispH }) => {
+      const scaleRef = dispW / 612;
+      const at = (nx: number, ny: number) => ({ x: nx * dispW, y: dispH - ny * dispH });
+      const boxOf = (x: number, y: number, w: number, h: number) => ({
+        x: Math.min(x, x + w) * dispW,
+        y: dispH - Math.max(y, y + h) * dispH,
+        width: Math.abs(w) * dispW,
+        height: Math.abs(h) * dispH,
+      });
 
-    const toPdfPt = (nx: number, ny: number): { x: number; y: number } => {
-      const dx = nx * dispW;
-      const dy = ny * dispH;
-      if (totalRot === 90) return { x: dy, y: dx };
-      if (totalRot === 180) return { x: rawW - dx, y: dy };
-      if (totalRot === 270) return { x: rawW - dy, y: rawH - dx };
-      return { x: dx, y: rawH - dy };
-    };
+      for (const ann of pageAnns) {
+        const c = hexToRgbNorm(ann.color);
+        const color = rgb(c.r, c.g, c.b);
 
-    for (const ann of pageAnns) {
-      const c = hexToRgbNorm(ann.color);
-      const color = rgb(c.r, c.g, c.b);
-
-      if (ann.type === 'text') {
-        const font = ann.bold ? fontBold : fontRegular;
-        const fontSize = Math.max(6, ann.fontSize * scaleRef);
-        const lines = toWinAnsiSafe(ann.text).split('\n');
-        const lineHeight = fontSize * 1.25;
-        if (ann.bgColor) {
-          const maxLineW = Math.max(...lines.map((l) => font.widthOfTextAtSize(l || ' ', fontSize)));
-          const bg = hexToRgbNorm(ann.bgColor);
-          const tl = toPdfPt(ann.x, ann.y);
-          const br = toPdfPt(
-            ann.x + (maxLineW + 10) / dispW,
-            ann.y + (lines.length * lineHeight + 6) / dispH,
-          );
-          page.drawRectangle({
-            x: Math.min(tl.x, br.x) - 2,
-            y: Math.min(tl.y, br.y) - 2,
-            width: Math.abs(br.x - tl.x) + 4,
-            height: Math.abs(br.y - tl.y) + 4,
-            color: rgb(bg.r, bg.g, bg.b),
-            opacity: 0.9,
-          });
-        }
-        lines.forEach((line, li) => {
-          const pos = toPdfPt(ann.x, ann.y + (fontSize + li * lineHeight) / dispH);
-          page.drawText(line, {
-            x: pos.x,
-            y: pos.y,
-            size: fontSize,
-            font,
-            color,
-            opacity: ann.opacity,
-            rotate: degrees(totalRot),
-          });
-        });
-      } else if (ann.type === 'draw' || ann.type === 'highlight') {
-        const thickness = Math.max(1, ann.strokeWidth * scaleRef);
-        const opacity = ann.type === 'highlight' ? Math.min(0.4, ann.opacity) : ann.opacity;
-        for (let p = 1; p < ann.points.length; p++) {
-          const a = toPdfPt(ann.points[p - 1].x, ann.points[p - 1].y);
-          const b = toPdfPt(ann.points[p].x, ann.points[p].y);
-          page.drawLine({
-            start: a,
-            end: b,
-            thickness,
-            color,
-            opacity,
-            lineCap: LineCapStyle.Round,
-          });
-        }
-      } else if (ann.type === 'rect') {
-        const p1 = toPdfPt(ann.x, ann.y);
-        const p2 = toPdfPt(ann.x + ann.w, ann.y + ann.h);
-        const fill = ann.fillColor ? hexToRgbNorm(ann.fillColor) : undefined;
-        page.drawRectangle({
-          x: Math.min(p1.x, p2.x),
-          y: Math.min(p1.y, p2.y),
-          width: Math.abs(p2.x - p1.x),
-          height: Math.abs(p2.y - p1.y),
-          borderColor: color,
-          borderWidth: Math.max(1, ann.strokeWidth * scaleRef),
-          borderOpacity: ann.opacity,
-          color: fill ? rgb(fill.r, fill.g, fill.b) : undefined,
-          opacity: fill ? 0.18 : undefined,
-        });
-      } else if (ann.type === 'ellipse') {
-        const center = toPdfPt(ann.x + ann.w / 2, ann.y + ann.h / 2);
-        const fill = ann.fillColor ? hexToRgbNorm(ann.fillColor) : undefined;
-        const rx = Math.abs(ann.w * dispW) / 2;
-        const ry = Math.abs(ann.h * dispH) / 2;
-        page.drawEllipse({
-          x: center.x,
-          y: center.y,
-          xScale: isSwapped ? ry : rx,
-          yScale: isSwapped ? rx : ry,
-          borderColor: color,
-          borderWidth: Math.max(1, ann.strokeWidth * scaleRef),
-          borderOpacity: ann.opacity,
-          color: fill ? rgb(fill.r, fill.g, fill.b) : undefined,
-          opacity: fill ? 0.18 : undefined,
-        });
-      } else if (ann.type === 'arrow') {
-        const start = toPdfPt(ann.x, ann.y);
-        const end = toPdfPt(ann.x + ann.w, ann.y + ann.h);
-        const thickness = Math.max(1, ann.strokeWidth * scaleRef);
-        page.drawLine({
-          start,
-          end,
-          thickness,
-          color,
-          opacity: ann.opacity,
-          lineCap: LineCapStyle.Round,
-        });
-        const angle = Math.atan2(end.y - start.y, end.x - start.x);
-        const headLen = Math.max(8, thickness * 4.2);
-        const wing1 = {
-          x: end.x - headLen * Math.cos(angle - Math.PI / 6),
-          y: end.y - headLen * Math.sin(angle - Math.PI / 6),
-        };
-        const wing2 = {
-          x: end.x - headLen * Math.cos(angle + Math.PI / 6),
-          y: end.y - headLen * Math.sin(angle + Math.PI / 6),
-        };
-        page.drawLine({ start: end, end: wing1, thickness, color, opacity: ann.opacity });
-        page.drawLine({ start: end, end: wing2, thickness, color, opacity: ann.opacity });
-      } else if (ann.type === 'note') {
-        // Draw sticky note badge with wrapped text
-        const fontSize = Math.max(8, 10 * scaleRef);
-        const pad = 6 * scaleRef;
-        const boxW = Math.min(dispW * 0.32, 160 * scaleRef);
-        const words = toWinAnsiSafe(ann.text).split(/\s+/);
-        const lines: string[] = [];
-        let cur = '';
-        for (const w of words) {
-          const test = cur ? `${cur} ${w}` : w;
-          if (fontRegular.widthOfTextAtSize(test, fontSize) > boxW - pad * 2 && cur) {
-            lines.push(cur);
-            cur = w;
-          } else {
-            cur = test;
+        if (ann.type === 'text') {
+          const font = ann.bold ? fontBold : fontRegular;
+          const fontSize = Math.max(6, ann.fontSize * scaleRef);
+          const lines = ann.text.split('\n');
+          const lineHeight = fontSize * 1.25;
+          const top = at(ann.x, ann.y);
+          if (ann.bgColor) {
+            const maxLineW = Math.max(...lines.map((l) => measureText(font, l || ' ', fontSize)));
+            const bg = hexToRgbNorm(ann.bgColor);
+            const h = lines.length * lineHeight + 6;
+            page.drawRectangle({
+              x: top.x - 2, y: top.y - h - 2, width: maxLineW + 14, height: h + 4,
+              color: rgb(bg.r, bg.g, bg.b), opacity: 0.9,
+            });
           }
-        }
-        if (cur) lines.push(cur);
-        const boxH = Math.max(24 * scaleRef, lines.length * fontSize * 1.3 + pad * 2);
-        const p1 = toPdfPt(ann.x, ann.y);
-        const p2 = toPdfPt(ann.x + boxW / dispW, ann.y + boxH / dispH);
-        page.drawRectangle({
-          x: Math.min(p1.x, p2.x),
-          y: Math.min(p1.y, p2.y),
-          width: Math.abs(p2.x - p1.x),
-          height: Math.abs(p2.y - p1.y),
-          color: rgb(1, 0.96, 0.65),
-          borderColor: rgb(0.85, 0.65, 0.08),
-          borderWidth: 1,
-          opacity: 0.96,
-        });
-        lines.forEach((line, li) => {
-          const tp = toPdfPt(ann.x + pad / dispW, ann.y + (pad + fontSize + li * fontSize * 1.3) / dispH);
-          page.drawText(line, {
-            x: tp.x,
-            y: tp.y,
-            size: fontSize,
-            font: fontRegular,
-            color: rgb(0.18, 0.14, 0.04),
-            rotate: degrees(totalRot),
+          for (const [li, line] of lines.entries()) {
+            await drawTextLine(page, line, {
+              x: top.x, y: top.y - fontSize - li * lineHeight, size: fontSize, font, color, opacity: ann.opacity,
+            });
+          }
+        } else if (ann.type === 'draw' || ann.type === 'highlight') {
+          const thickness = Math.max(1, ann.strokeWidth * scaleRef);
+          const opacity = ann.type === 'highlight' ? Math.min(0.4, ann.opacity) : ann.opacity;
+          const pts = ann.points.map((p) => at(p.x, p.y));
+          if (pts.length > 1) {
+            // One path, so that overlapping segments of a transparent stroke do not get darker
+            const path = pts.map((p, k) => `${k ? 'L' : 'M'}${p.x.toFixed(2)} ${(-p.y).toFixed(2)}`).join(' ');
+            page.pushOperators(pushGraphicsState(), setLineJoin(LineJoinStyle.Round));
+            page.drawSvgPath(path, {
+              x: 0, y: 0, borderColor: color, borderWidth: thickness, borderOpacity: opacity, borderLineCap: LineCapStyle.Round,
+            });
+            page.pushOperators(popGraphicsState());
+          }
+        } else if (ann.type === 'rect' || ann.type === 'ellipse') {
+          const box = boxOf(ann.x, ann.y, ann.w, ann.h);
+          const fill = ann.fillColor ? hexToRgbNorm(ann.fillColor) : undefined;
+          const style = {
+            borderColor: color,
+            borderWidth: Math.max(1, ann.strokeWidth * scaleRef),
+            borderOpacity: ann.opacity,
+            color: fill ? rgb(fill.r, fill.g, fill.b) : undefined,
+            opacity: fill ? 0.18 : undefined,
+          };
+          if (ann.type === 'rect') page.drawRectangle({ ...box, ...style });
+          else {
+            page.drawEllipse({
+              x: box.x + box.width / 2, y: box.y + box.height / 2, xScale: box.width / 2, yScale: box.height / 2, ...style,
+            });
+          }
+        } else if (ann.type === 'arrow') {
+          const start = at(ann.x, ann.y);
+          const end = at(ann.x + ann.w, ann.y + ann.h);
+          const thickness = Math.max(1, ann.strokeWidth * scaleRef);
+          const angle = Math.atan2(end.y - start.y, end.x - start.x);
+          const headLen = Math.max(8, thickness * 4.2);
+          const wing = (turn: number) => ({
+            x: end.x - headLen * Math.cos(angle + turn),
+            y: end.y - headLen * Math.sin(angle + turn),
           });
-        });
-      } else if (ann.type === 'image') {
-        try {
-          const isPng = ann.dataUrl.startsWith('data:image/png');
-          const resp = await fetch(ann.dataUrl);
-          const buf = new Uint8Array(await resp.arrayBuffer());
-          const img = isPng ? await out.embedPng(buf) : await out.embedJpg(buf);
-          const p1 = toPdfPt(ann.x, ann.y);
-          const p2 = toPdfPt(ann.x + ann.w, ann.y + ann.h);
+          const line = { thickness, color, opacity: ann.opacity, lineCap: LineCapStyle.Round };
+          page.drawLine({ start, end, ...line });
+          page.drawLine({ start: end, end: wing(-Math.PI / 6), ...line });
+          page.drawLine({ start: end, end: wing(Math.PI / 6), ...line });
+        } else if (ann.type === 'note') {
+          // Sticky note badge with wrapped text
+          const fontSize = Math.max(8, 10 * scaleRef);
+          const pad = 6 * scaleRef;
+          const boxW = Math.min(dispW * 0.32, 160 * scaleRef);
+          const lines = wrapText(ann.text, fontRegular, fontSize, boxW - pad * 2);
+          const boxH = Math.max(24 * scaleRef, lines.length * fontSize * 1.3 + pad * 2);
+          const top = at(ann.x, ann.y);
+          page.drawRectangle({
+            x: top.x, y: top.y - boxH, width: boxW, height: boxH,
+            color: rgb(1, 0.96, 0.65), borderColor: rgb(0.85, 0.65, 0.08), borderWidth: 1, opacity: 0.96,
+          });
+          for (const [li, line] of lines.entries()) {
+            await drawTextLine(page, line, {
+              x: top.x + pad, y: top.y - pad - fontSize - li * fontSize * 1.3, size: fontSize, font: fontRegular, color: rgb(0.18, 0.14, 0.04),
+            });
+          }
+        } else if (ann.type === 'image') {
+          const box = boxOf(ann.x, ann.y, ann.w, ann.h);
+          const img = await embedAnyImage(out, ann.dataUrl);
+          // Keep the picture's proportions, exactly like the on-screen preview
+          const fit = Math.min(box.width / img.width, box.height / img.height);
+          const width = img.width * fit;
+          const height = img.height * fit;
           page.drawImage(img, {
-            x: Math.min(p1.x, p2.x),
-            y: Math.min(p1.y, p2.y),
-            width: Math.abs(p2.x - p1.x),
-            height: Math.abs(p2.y - p1.y),
-            opacity: ann.opacity,
+            x: box.x + (box.width - width) / 2, y: box.y + (box.height - height) / 2, width, height, opacity: ann.opacity,
           });
-        } catch {
-          // Skip invalid embedded image
         }
       }
-    }
+    });
   }
 
   return out.save({ useObjectStreams: true });

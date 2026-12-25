@@ -15,8 +15,11 @@ import {
   exportHtmlToPdf,
   exportSheetToCsv,
   exportSheetsToXlsx,
+  rowsToHtmlTable,
+  safeSheetName,
 } from '../../lib/officeEngine';
-import { downloadBytes, downloadText, stripExtension } from '../../lib/format';
+import { Workbook, colIndexToLetter, renameSheetInFormula, shiftFormula } from '../../lib/formula';
+import { downloadBytes, downloadText, escapeHtml, stripExtension } from '../../lib/format';
 
 interface SpreadsheetEditorProps {
   doc: OpenDocument;
@@ -24,126 +27,15 @@ interface SpreadsheetEditorProps {
   onToast: (type: 'success' | 'error' | 'info' | 'warning', title: string, desc?: string) => void;
 }
 
-function colIndexToLetter(index: number): string {
-  let s = '';
-  let n = index;
-  while (n >= 0) {
-    s = String.fromCharCode((n % 26) + 65) + s;
-    n = Math.floor(n / 26) - 1;
-  }
-  return s;
-}
-
-function colLetterToIndex(label: string): number {
-  let idx = 0;
-  for (let i = 0; i < label.length; i++) {
-    idx = idx * 26 + (label.charCodeAt(i) - 64);
-  }
-  return idx - 1;
-}
-
-/** Safe lightweight formula evaluator supporting SUM, AVG/AVERAGE, MIN, MAX, COUNT, and cell arithmetic */
-function evaluateCell(
-  raw: string,
-  rows: string[][],
-  visited: Set<string> = new Set(),
-): string {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('=')) return raw;
-
-  const expr = trimmed.slice(1).trim();
-
-  const resolveRef = (ref: string): number => {
-    const m = ref.toUpperCase().match(/^([A-Z]+)(\d+)$/);
-    if (!m) return 0;
-    const c = colLetterToIndex(m[1]);
-    const r = parseInt(m[2], 10) - 1;
-    const key = `${r}:${c}`;
-    if (visited.has(key)) return 0;
-    const val = rows[r]?.[c];
-    if (val === undefined) return 0;
-    const nextVisited = new Set(visited);
-    nextVisited.add(key);
-    const resolved = val.trim().startsWith('=') ? evaluateCell(val, rows, nextVisited) : val;
-    const num = parseFloat(resolved.replace(/,/g, ''));
-    return Number.isFinite(num) ? num : 0;
-  };
-
-  const expandRange = (range: string): number[] => {
-    const parts = range.split(':');
-    if (parts.length !== 2) return [resolveRef(range)];
-    const m1 = parts[0].trim().toUpperCase().match(/^([A-Z]+)(\d+)$/);
-    const m2 = parts[1].trim().toUpperCase().match(/^([A-Z]+)(\d+)$/);
-    if (!m1 || !m2) return [];
-    const c1 = colLetterToIndex(m1[1]);
-    const r1 = parseInt(m1[2], 10) - 1;
-    const c2 = colLetterToIndex(m2[1]);
-    const r2 = parseInt(m2[2], 10) - 1;
-    const vals: number[] = [];
-    for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r++) {
-      for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c++) {
-        const key = `${r}:${c}`;
-        if (visited.has(key)) continue;
-        const rawCell = rows[r]?.[c] ?? '';
-        const nextVisited = new Set(visited);
-        nextVisited.add(key);
-        const text = rawCell.trim().startsWith('=')
-          ? evaluateCell(rawCell, rows, nextVisited)
-          : rawCell;
-        const n = parseFloat(text.replace(/,/g, ''));
-        if (Number.isFinite(n)) vals.push(n);
-      }
-    }
-    return vals;
-  };
-
-  // Replace aggregate functions
-  const replacedFns = expr.replace(
-    /\b(SUM|AVERAGE|AVG|MIN|MAX|COUNT)\s*\(([^)]+)\)/gi,
-    (_, fnName: string, argsStr: string) => {
-      const nums: number[] = [];
-      for (const arg of argsStr.split(',')) {
-        const a = arg.trim();
-        if (a.includes(':')) nums.push(...expandRange(a));
-        else if (/^[A-Za-z]+\d+$/.test(a)) nums.push(resolveRef(a));
-        else {
-          const n = parseFloat(a);
-          if (Number.isFinite(n)) nums.push(n);
-        }
-      }
-      const fn = fnName.toUpperCase();
-      if (fn === 'SUM') return String(nums.reduce((s, n) => s + n, 0));
-      if (fn === 'AVG' || fn === 'AVERAGE')
-        return nums.length ? String(nums.reduce((s, n) => s + n, 0) / nums.length) : '0';
-      if (fn === 'MIN') return nums.length ? String(Math.min(...nums)) : '0';
-      if (fn === 'MAX') return nums.length ? String(Math.max(...nums)) : '0';
-      if (fn === 'COUNT') return String(nums.length);
-      return '0';
-    },
-  );
-
-  // Replace standalone cell references
-  const replacedRefs = replacedFns.replace(/\b([A-Za-z]+)(\d+)\b/g, (match) =>
-    String(resolveRef(match)),
-  );
-
-  // Evaluate only safe arithmetic characters
-  if (!/^[\d\s+\-*/().]+$/.test(replacedRefs)) return '#ERR';
-  try {
-    const val = Function(`"use strict"; return (${replacedRefs})`)() as number;
-    if (!Number.isFinite(val)) return '#DIV/0';
-    return Number.isInteger(val) ? String(val) : val.toFixed(2).replace(/\.?0+$/, '');
-  } catch {
-    return '#ERR';
-  }
-}
-
 export const SpreadsheetEditor: React.FC<SpreadsheetEditorProps> = ({
   doc,
   onChange,
   onToast,
 }) => {
-  const sheets = doc.sheets && doc.sheets.length > 0 ? doc.sheets : [{ name: 'Sheet1', rows: [['', ''], ['', '']] }];
+  const sheets: SheetData[] = useMemo(
+    () => (doc.sheets && doc.sheets.length > 0 ? doc.sheets : [{ name: 'Sheet1', rows: [['', ''], ['', '']] }]),
+    [doc.sheets],
+  );
   const [activeSheetIdx, setActiveSheetIdx] = useState(0);
   const [selectedCell, setSelectedCell] = useState<{ r: number; c: number }>({ r: 0, c: 0 });
   const [showFormulas, setShowFormulas] = useState(false);
@@ -158,18 +50,37 @@ export const SpreadsheetEditor: React.FC<SpreadsheetEditorProps> = ({
     onChange({ sheets: next, dirty: true, updatedAt: Date.now() });
   };
 
+  /** Applies `edit` to every formula of the workbook (its original value stays attached) */
+  const mapFormulas = (list: SheetData[], edit: (formula: string, sheetName: string) => string): SheetData[] =>
+    list.map((s) => {
+      let changed = false;
+      const meta = s.meta?.map((row) => [...row]);
+      const rows = s.rows.map((row, r) =>
+        row.map((cell, c) => {
+          const m = meta?.[r]?.[c];
+          if (!cell.trim().startsWith('=') || (m?.literal && m.text === cell)) return cell;
+          const next = edit(cell, s.name);
+          if (next === cell) return cell;
+          changed = true;
+          if (meta && m && m.text === cell) meta[r][c] = { ...m, text: next };
+          return next;
+        }),
+      );
+      return changed ? { ...s, rows, meta } : s;
+    });
+
   const setCell = (r: number, c: number, value: string) => {
     const next = sheets.map((s, si) => {
       if (si !== safeIdx) return s;
       const rows = s.rows.map((row, ri) => (ri === r ? row.map((cell, ci) => (ci === c ? value : cell)) : row));
-      return { ...s, rows };
+      return { ...s, rows, edited: true };
     });
     updateSheets(next);
   };
 
   const addRow = () => {
     const next = sheets.map((s, si) =>
-      si === safeIdx ? { ...s, rows: [...s.rows, Array(colCount).fill('')] } : s,
+      si === safeIdx ? { ...s, rows: [...s.rows, Array<string>(colCount).fill('')], edited: true } : s,
     );
     updateSheets(next);
   };
@@ -177,15 +88,23 @@ export const SpreadsheetEditor: React.FC<SpreadsheetEditorProps> = ({
   const deleteSelectedRow = () => {
     if (currentSheet.rows.length <= 1) return;
     const next = sheets.map((s, si) =>
-      si === safeIdx ? { ...s, rows: s.rows.filter((_, ri) => ri !== selectedCell.r) } : s,
+      si === safeIdx
+        ? {
+            ...s,
+            rows: s.rows.filter((_, ri) => ri !== selectedCell.r),
+            meta: s.meta?.filter((_, ri) => ri !== selectedCell.r),
+            edited: true,
+          }
+        : s,
     );
+    const target = currentSheet.name;
     setSelectedCell((prev) => ({ r: Math.max(0, prev.r - 1), c: prev.c }));
-    updateSheets(next);
+    updateSheets(mapFormulas(next, (f, own) => shiftFormula(f, own, target, 'row', selectedCell.r)));
   };
 
   const addColumn = () => {
     const next = sheets.map((s, si) =>
-      si === safeIdx ? { ...s, rows: s.rows.map((row) => [...row, '']) } : s,
+      si === safeIdx ? { ...s, rows: s.rows.map((row) => [...row, '']), edited: true } : s,
     );
     updateSheets(next);
   };
@@ -194,18 +113,28 @@ export const SpreadsheetEditor: React.FC<SpreadsheetEditorProps> = ({
     if (colCount <= 1) return;
     const next = sheets.map((s, si) =>
       si === safeIdx
-        ? { ...s, rows: s.rows.map((row) => row.filter((_, ci) => ci !== selectedCell.c)) }
+        ? {
+            ...s,
+            rows: s.rows.map((row) => row.filter((_, ci) => ci !== selectedCell.c)),
+            // Array.from fills gaps: filter() would skip them and shift the remaining cells
+            meta: s.meta?.map((row) => Array.from(row).filter((_, ci) => ci !== selectedCell.c)),
+            edited: true,
+          }
         : s,
     );
+    const target = currentSheet.name;
     setSelectedCell((prev) => ({ r: prev.r, c: Math.max(0, prev.c - 1) }));
-    updateSheets(next);
+    updateSheets(mapFormulas(next, (f, own) => shiftFormula(f, own, target, 'col', selectedCell.c)));
   };
 
   const addSheet = () => {
-    const name = `Sheet${sheets.length + 1}`;
+    const used = new Set(sheets.map((s) => s.name.toLowerCase()));
+    let n = sheets.length + 1;
+    while (used.has(`sheet${n}`)) n++;
+    const name = `Sheet${n}`;
     updateSheets([
       ...sheets,
-      { name, rows: Array.from({ length: 10 }, () => Array(6).fill('')) },
+      { name, rows: Array.from({ length: 10 }, () => Array<string>(6).fill('')) },
     ]);
     setActiveSheetIdx(sheets.length);
   };
@@ -214,27 +143,32 @@ export const SpreadsheetEditor: React.FC<SpreadsheetEditorProps> = ({
     const current = sheets[idx].name;
     const nextName = window.prompt('Rename sheet:', current);
     if (!nextName || !nextName.trim()) return;
-    updateSheets(sheets.map((s, i) => (i === idx ? { ...s, name: nextName.trim() } : s)));
+    const others = new Set(sheets.filter((_, i) => i !== idx).map((s) => s.name.toLowerCase()));
+    const name = safeSheetName(nextName, others);
+    if (name !== nextName.trim()) onToast('info', `Sheet renamed to "${name}"`, 'Sheet names must be unique, without / \\ ? * [ ] : and at most 31 characters.');
+    updateSheets(
+      mapFormulas(sheets, (f) => renameSheetInFormula(f, current, name)).map((s, i) => (i === idx ? { ...s, name } : s)),
+    );
   };
 
   const deleteSheet = (idx: number) => {
     if (sheets.length <= 1) return;
-    const next = sheets.filter((_, i) => i !== idx);
-    updateSheets(next);
-    setActiveSheetIdx(Math.max(0, idx - 1));
+    const { name, rows } = sheets[idx];
+    if (rows.some((row) => row.some(Boolean)) && !window.confirm(`Delete sheet "${name}" and everything in it?`)) return;
+    updateSheets(sheets.filter((_, i) => i !== idx).map((s) => ({ ...s, edited: true })));
+    // Stay on the sheet the user was looking at
+    setActiveSheetIdx(idx < safeIdx ? safeIdx - 1 : Math.min(safeIdx, sheets.length - 2));
   };
 
   const activeRawValue = currentSheet.rows[selectedCell.r]?.[selectedCell.c] ?? '';
   const activeCoord = `${colIndexToLetter(selectedCell.c)}${selectedCell.r + 1}`;
   const baseName = stripExtension(doc.name);
 
-  const displayMatrix = useMemo(
-    () =>
-      currentSheet.rows.map((row) =>
-        row.map((cell) => (showFormulas ? cell : evaluateCell(cell, currentSheet.rows))),
-      ),
-    [currentSheet.rows, showFormulas],
-  );
+  const calculatedRows = useMemo(() => {
+    const calc = new Workbook(sheets);
+    return currentSheet.rows.map((row, r) => row.map((_, c) => calc.display(currentSheet, r, c)));
+  }, [sheets, currentSheet]);
+  const displayMatrix = showFormulas ? currentSheet.rows : calculatedRows;
 
   // Compute comfortable auto-fit column widths from content length
   const colWidths = useMemo(() => {
@@ -264,10 +198,7 @@ export const SpreadsheetEditor: React.FC<SpreadsheetEditorProps> = ({
   };
 
   const handleExportCsv = () => {
-    const csv = exportSheetToCsv({
-      ...currentSheet,
-      rows: displayMatrix,
-    });
+    const csv = exportSheetToCsv(calculatedRows);
     downloadText(csv, `${baseName}_${currentSheet.name}.csv`, 'text/csv;charset=utf-8');
     onToast('success', 'Exported CSV');
   };
@@ -275,20 +206,8 @@ export const SpreadsheetEditor: React.FC<SpreadsheetEditorProps> = ({
   const handleExportPdf = async () => {
     setExporting(true);
     try {
-      const htmlRows = displayMatrix
-        .map((row, ri) => {
-          const cells = row
-            .map((v) =>
-              ri === 0
-                ? `<th>${v.replace(/</g, '&lt;')}</th>`
-                : `<td>${v.replace(/</g, '&lt;')}</td>`,
-            )
-            .join('');
-          return `<tr>${cells}</tr>`;
-        })
-        .join('');
       const bytes = await exportHtmlToPdf(
-        `<h2>${doc.name} — ${currentSheet.name}</h2><table style="font-size:11px;">${htmlRows}</table>`,
+        `<h2>${escapeHtml(doc.name)} — ${escapeHtml(currentSheet.name)}</h2>${rowsToHtmlTable(calculatedRows, 11)}`,
         baseName,
       );
       downloadBytes(bytes, `${baseName}.pdf`, 'application/pdf');

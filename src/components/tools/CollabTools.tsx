@@ -30,7 +30,10 @@ export const CollabTools: React.FC<CollabToolsProps> = ({ tool, onBack, onToast 
   const [localSignal, setLocalSignal] = useState('');
   const [remoteSignal, setRemoteSignal] = useState('');
   const [receivedFiles, setReceivedFiles] = useState<{ name: string; blob: Blob }[]>([]);
-  const rxMeta = useRef<{ name: string; type: string; chunks: ArrayBuffer[] } | null>(null);
+  const rxMeta = useRef<{ name: string; type: string; size?: number; received: number; chunks: ArrayBuffer[] } | null>(null);
+  /** Files are sent one after another: the channel carries a single stream */
+  const sendQueue = useRef<Promise<void>>(Promise.resolve());
+  const [transfer, setTransfer] = useState<{ name: string; percent: number } | null>(null);
 
   /* === Whiteboard State === */
   const boardRef = useRef<HTMLCanvasElement>(null);
@@ -66,13 +69,24 @@ export const CollabTools: React.FC<CollabToolsProps> = ({ tool, onBack, onToast 
     ctx.stroke();
   };
 
+  const showProgress = (name: string, done: number, total: number) => {
+    const percent = Math.floor((done / Math.max(1, total)) * 100);
+    setTransfer((t) => (t?.name === name && t.percent === percent ? t : { name, percent }));
+  };
+
   const attachChannel = (dc: RTCDataChannel) => {
     dc.binaryType = 'arraybuffer';
     dc.onopen = () => {
       setConnState('connected');
       onToast('success', 'Peer connected directly over WebRTC!');
     };
-    dc.onclose = () => setConnState('idle');
+    dc.onclose = () => {
+      if (dcRef.current !== dc) return; // replaced by a newer connection
+      setConnState('idle');
+      if (rxMeta.current) onToast('error', 'Connection lost', `${rxMeta.current.name} was not received completely.`);
+      rxMeta.current = null;
+      setTransfer(null);
+    };
     dc.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
         try {
@@ -84,18 +98,27 @@ export const CollabTools: React.FC<CollabToolsProps> = ({ tool, onBack, onToast 
             ctx.fillStyle = '#ffffff';
             ctx.fillRect(0, 0, boardRef.current.width, boardRef.current.height);
           } else if (msg.kind === 'file-start') {
-            rxMeta.current = { name: msg.name || 'shared_file', type: msg.type || 'application/octet-stream', chunks: [] };
+            rxMeta.current = { name: msg.name || 'shared_file', type: msg.type || 'application/octet-stream', size: msg.size, received: 0, chunks: [] };
           } else if (msg.kind === 'file-end' && rxMeta.current) {
-            const blob = new Blob(rxMeta.current.chunks, { type: rxMeta.current.type });
-            setReceivedFiles((r) => [...r, { name: rxMeta.current!.name, blob }]);
-            onToast('success', `Received ${rxMeta.current.name}`);
+            const { name, type, size, received, chunks } = rxMeta.current;
             rxMeta.current = null;
+            setTransfer(null);
+            if (size !== undefined && size !== received) {
+              onToast('error', `${name} arrived incomplete`, 'Ask your peer to send it again.');
+              return;
+            }
+            setReceivedFiles((r) => [...r, { name, blob: new Blob(chunks, { type }) }]);
+            onToast('success', `Received ${name}`);
           }
         } catch {
           // ignore
         }
       } else if (rxMeta.current) {
-        rxMeta.current.chunks.push(ev.data as ArrayBuffer);
+        const rx = rxMeta.current;
+        const chunk = ev.data as ArrayBuffer;
+        rx.chunks.push(chunk);
+        rx.received += chunk.byteLength;
+        if (rx.size) showProgress(rx.name, rx.received, rx.size);
       }
     };
     dcRef.current = dc;
@@ -110,58 +133,127 @@ export const CollabTools: React.FC<CollabToolsProps> = ({ tool, onBack, onToast 
       };
     });
 
-  const createOffer = async () => {
+  /** Starts a fresh connection and drops the previous one */
+  const newConnection = () => {
+    const [oldChannel, oldPc] = [dcRef.current, pcRef.current];
+    dcRef.current = null;
+    oldChannel?.close();
+    oldPc?.close();
     const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
     pcRef.current = pc;
-    attachChannel(pc.createDataChannel('openfolio'));
+    pc.onconnectionstatechange = () => {
+      if (pcRef.current !== pc || pc.connectionState !== 'failed') return;
+      setConnState('idle');
+      onToast('error', 'Could not reach your peer', 'A firewall may block direct connections. Try again on the same network.');
+    };
     setConnState('connecting');
-    await pc.setLocalDescription(await pc.createOffer());
-    await waitIceComplete(pc);
-    setLocalSignal(btoa(JSON.stringify(pc.localDescription)));
-    onToast('info', 'Offer code ready — copy & share with peer');
+    return pc;
+  };
+
+  const createOffer = async () => {
+    try {
+      const pc = newConnection();
+      attachChannel(pc.createDataChannel('openfolio'));
+      await pc.setLocalDescription(await pc.createOffer());
+      await waitIceComplete(pc);
+      setLocalSignal(btoa(JSON.stringify(pc.localDescription)));
+      onToast('info', 'Offer code ready — copy & share with peer');
+    } catch (e) {
+      setConnState('idle');
+      onToast('error', 'Could not create an offer code', (e as Error).message);
+    }
+  };
+
+  const readSignal = (expected: 'offer' | 'answer'): RTCSessionDescriptionInit | null => {
+    try {
+      const desc = JSON.parse(atob(remoteSignal.replace(/\s+/g, ''))) as RTCSessionDescriptionInit;
+      if (desc.type === expected) return desc;
+      onToast('error', `This is an ${desc.type} code`, `Paste the ${expected} code from your peer here.`);
+    } catch {
+      onToast('error', `Invalid ${expected} code`, 'Copy the whole code from your peer.');
+    }
+    return null;
   };
 
   const acceptOfferCreateAnswer = async () => {
+    const desc = readSignal('offer');
+    if (!desc) return;
     try {
-      const desc = JSON.parse(atob(remoteSignal.trim())) as RTCSessionDescriptionInit;
-      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-      pcRef.current = pc;
+      const pc = newConnection();
       pc.ondatachannel = (ev) => attachChannel(ev.channel);
-      setConnState('connecting');
       await pc.setRemoteDescription(desc);
       await pc.setLocalDescription(await pc.createAnswer());
       await waitIceComplete(pc);
       setLocalSignal(btoa(JSON.stringify(pc.localDescription)));
       onToast('info', 'Answer code ready — send back to creator');
-    } catch {
-      onToast('error', 'Invalid offer code');
+    } catch (e) {
+      setConnState('idle');
+      onToast('error', 'Could not use this offer code', (e as Error).message);
     }
   };
 
   const finalizeAnswer = async () => {
+    const desc = readSignal('answer');
+    if (!desc) return;
+    if (pcRef.current?.signalingState !== 'have-local-offer') {
+      onToast('warning', 'Create an offer code first', 'The answer must belong to the offer from this page.');
+      return;
+    }
     try {
-      const desc = JSON.parse(atob(remoteSignal.trim())) as RTCSessionDescriptionInit;
-      await pcRef.current?.setRemoteDescription(desc);
-    } catch {
-      onToast('error', 'Invalid answer code');
+      await pcRef.current.setRemoteDescription(desc);
+    } catch (e) {
+      onToast('error', 'Could not use this answer code', (e as Error).message);
     }
   };
 
-  const sendFile = async (files: File[]) => {
-    const f = files[0];
+  /** Waits until at most `limit` bytes are still queued in the browser */
+  const waitForBuffer = (dc: RTCDataChannel, limit: number) =>
+    new Promise<void>((resolve, reject) => {
+      const check = () => {
+        const closed = dc.readyState !== 'open';
+        if (!closed && dc.bufferedAmount > limit) return;
+        clearInterval(timer);
+        dc.removeEventListener('bufferedamountlow', check);
+        dc.removeEventListener('close', check);
+        if (closed) reject(new Error('The connection was closed.'));
+        else resolve();
+      };
+      dc.bufferedAmountLowThreshold = limit;
+      dc.addEventListener('bufferedamountlow', check);
+      dc.addEventListener('close', check);
+      const timer = setInterval(check, 500);
+      check();
+    });
+
+  const sendFile = async (f: File) => {
     const dc = dcRef.current;
-    if (!f || !dc || dc.readyState !== 'open') {
+    if (!dc || dc.readyState !== 'open') {
       onToast('warning', 'Connect a peer first before sending');
       return;
     }
-    const buf = await f.arrayBuffer();
-    dc.send(JSON.stringify({ kind: 'file-start', name: f.name, type: f.type }));
     const chunkSize = 16384;
-    for (let off = 0; off < buf.byteLength; off += chunkSize) {
-      dc.send(buf.slice(off, off + chunkSize));
+    const blockSize = 1024 * 1024;
+    try {
+      dc.send(JSON.stringify({ kind: 'file-start', name: f.name, type: f.type, size: f.size }));
+      for (let off = 0; off < f.size; off += blockSize) {
+        const block = await f.slice(off, off + blockSize).arrayBuffer();
+        // Sending faster than the network can carry overflows the channel and closes it
+        await waitForBuffer(dc, blockSize);
+        for (let i = 0; i < block.byteLength; i += chunkSize) dc.send(block.slice(i, i + chunkSize));
+        showProgress(f.name, off + block.byteLength, f.size);
+      }
+      dc.send(JSON.stringify({ kind: 'file-end' }));
+      await waitForBuffer(dc, 0);
+      onToast('success', `Sent ${f.name} (${formatBytes(f.size)})`);
+    } catch (e) {
+      onToast('error', `Could not send ${f.name}`, (e as Error).message);
+    } finally {
+      setTransfer(null);
     }
-    dc.send(JSON.stringify({ kind: 'file-end' }));
-    onToast('success', `Sent ${f.name} (${formatBytes(buf.byteLength)})`);
+  };
+
+  const sendFiles = (files: File[]) => {
+    for (const f of files) sendQueue.current = sendQueue.current.then(() => sendFile(f));
   };
 
   const getBoardPt = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -224,10 +316,14 @@ export const CollabTools: React.FC<CollabToolsProps> = ({ tool, onBack, onToast 
               </button>
               <button
                 onClick={async () => {
+                  try {
                   const url = boardRef.current?.toDataURL('image/png');
                   if (!url) return;
                   const bytes = await imagesToPdf([{ id: uid('wb'), name: 'wb', dataUrl: url, width: 1200, height: 680, rotation: 0, size: 1 }], { pageSize: 'a4', orientation: 'landscape', marginPt: 12, fitMode: 'contain', quality: 0.92 });
                   downloadBytes(bytes, 'whiteboard.pdf', 'application/pdf');
+                  } catch (e) {
+                    onToast('error', 'Could not create PDF', (e as Error).message);
+                  }
                 }}
                 className="btn-primary py-1.5 text-xs"
               >
@@ -242,7 +338,7 @@ export const CollabTools: React.FC<CollabToolsProps> = ({ tool, onBack, onToast 
               width={1200}
               height={620}
               style={{ touchAction: 'none' }}
-              onPointerDown={(e) => { drawing.current = true; lastPt.current = getBoardPt(e); }}
+              onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); drawing.current = true; lastPt.current = getBoardPt(e); }}
               onPointerMove={(e) => {
                 if (!drawing.current || !lastPt.current) return;
                 const pt = getBoardPt(e);
@@ -255,7 +351,7 @@ export const CollabTools: React.FC<CollabToolsProps> = ({ tool, onBack, onToast 
                 lastPt.current = pt;
               }}
               onPointerUp={() => { drawing.current = false; lastPt.current = null; }}
-              onPointerLeave={() => { drawing.current = false; lastPt.current = null; }}
+              onPointerCancel={() => { drawing.current = false; lastPt.current = null; }}
               className="w-full cursor-crosshair block"
             />
           </div>
@@ -292,7 +388,13 @@ export const CollabTools: React.FC<CollabToolsProps> = ({ tool, onBack, onToast 
 
         {tool.id === 'p2p-share' && (
           <div className="space-y-3 border-t border-line pt-4">
-            <DropZone onFiles={(f) => void sendFile(f)} compact icon={<Send className="h-5 w-5" />} title="Drop any file to send directly to connected peer" subtitle="Zero server upload — transmitted over encrypted WebRTC DataChannel" />
+            <DropZone onFiles={sendFiles} multiple compact icon={<Send className="h-5 w-5" />} title="Drop files to send directly to connected peer" subtitle="Zero server upload — transmitted over encrypted WebRTC DataChannel" />
+            {transfer && (
+              <div className="space-y-1 text-xs text-ink-secondary">
+                <div className="flex justify-between"><span className="truncate">{transfer.name}</span><span>{transfer.percent}%</span></div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-subtle"><div className="h-full bg-accent" style={{ width: `${transfer.percent}%` }} /></div>
+              </div>
+            )}
             {receivedFiles.length > 0 && (
               <div className="space-y-1.5">
                 <div className="label-sm">Received Files</div>

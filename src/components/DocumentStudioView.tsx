@@ -243,6 +243,7 @@ export const DocumentStudioView: React.FC<DocumentStudioViewProps> = ({
           <ImageEditor
             key={activeDoc.id}
             doc={activeDoc}
+            onChange={(patch) => onUpdateDoc(activeDoc.id, patch)}
             onOpenPdfInEditor={onOpenPdfInEditor}
             onToast={onToast}
           />

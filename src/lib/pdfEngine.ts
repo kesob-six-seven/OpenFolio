@@ -1,4 +1,5 @@
 import * as pdfjsLib from 'pdfjs-dist';
+import { PASSWORD_REQUIRED_MESSAGE } from './pdfLoad';
 // Bundle the worker locally with Vite so the app works 100% offline with zero CDN dependency
 import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
@@ -18,7 +19,13 @@ export async function loadPdfDocument(bytes: Uint8Array): Promise<PDFDocumentPro
     useSystemFonts: true,
     isEvalSupported: false,
   });
-  return task.promise;
+  try {
+    return await task.promise;
+  } catch (e) {
+    if ((e as Error).name === 'PasswordException') throw new Error(PASSWORD_REQUIRED_MESSAGE);
+    if ((e as Error).name === 'InvalidPDFException') throw new Error('This file is damaged or is not a valid PDF. Try Repair PDF.');
+    throw e;
+  }
 }
 
 export interface RenderPageOptions {

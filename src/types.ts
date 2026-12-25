@@ -48,11 +48,64 @@ export interface OpenDocument {
   language?: string;
   /** Optional original extension without dot */
   ext: string;
+  /** Edits made in the PDF editor; the original bytes stay untouched until export */
+  pdfState?: PdfEditorState;
+  /** Edits made in the image editor */
+  imageState?: ImageEditorState;
+}
+
+export interface PdfPageEntry {
+  key: string;
+  /** 0-based page in the source PDF */
+  originalIndex: number;
+  /** 0, 90, 180, 270 */
+  addedRotation: number;
+}
+
+export interface PdfEditorSnapshot {
+  pages: PdfPageEntry[];
+  annotations: PdfAnnotation[];
+}
+
+export interface PdfEditorState extends PdfEditorSnapshot {
+  history: PdfEditorSnapshot[];
+  future: PdfEditorSnapshot[];
+  activePage: number;
+  zoom: number;
+}
+
+export interface ImageEditorState {
+  rotation: number;
+  flipH: boolean;
+  flipV: boolean;
+  brightness: number;
+  contrast: number;
+  grayscale: boolean;
+  zoom: number;
+  format: 'image/png' | 'image/jpeg' | 'image/webp';
+  quality: number;
 }
 
 export interface SheetData {
   name: string;
+  /** What the user sees and edits: text, numbers as displayed, or formulas starting with "=" */
   rows: string[][];
+  /** Original typed values of an opened workbook, same shape as `rows` */
+  meta?: (CellMeta | undefined)[][];
+  /** Set once anything in the sheet was changed */
+  edited?: boolean;
+}
+
+/** Only valid while the cell still shows `text`; after an edit just the number format is reused */
+export interface CellMeta {
+  text: string;
+  v: string | number | boolean;
+  /** Excel error code such as #N/A */
+  err?: string;
+  /** Number format */
+  z?: string;
+  /** Text that starts with "=" but is not a formula */
+  literal?: boolean;
 }
 
 export interface SlideData {

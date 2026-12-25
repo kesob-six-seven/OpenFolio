@@ -89,11 +89,37 @@ export function App() {
 
   const dismissToast = useCallback((id: string) => setToasts((prev) => prev.filter((t) => t.id !== id)), []);
 
+  /** Version of each open document that was last copied to Recent files */
+  const storedDocs = useRef(new Map<string, OpenDocument>());
+
+  // Keep a private copy of edits, so that a closed tab or a crash does not lose work
+  useEffect(() => {
+    const changed = openDocs.filter((d) => storedDocs.current.get(d.id) !== d);
+    if (changed.length === 0) return;
+    const timer = setTimeout(() => {
+      for (const d of changed) storedDocs.current.set(d.id, d);
+      void Promise.all(changed.map(saveRecentDocument)).then(refreshRecent);
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [openDocs, refreshRecent]);
+
+  const hasUnsaved = openDocs.some((d) => d.dirty);
+  useEffect(() => {
+    if (!hasUnsaved) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasUnsaved]);
+
   const openDocumentObj = useCallback(
     (doc: OpenDocument) => {
       setOpenDocs((prev) => (prev.some((d) => d.id === doc.id) ? prev : [...prev, doc]));
       setActiveDocId(doc.id);
       setActiveView('editor');
+      storedDocs.current.set(doc.id, doc);
       void saveRecentDocument(doc).then(refreshRecent);
     },
     [refreshRecent],
@@ -110,11 +136,14 @@ export function App() {
         return;
       }
       let lastId: string | null = null;
+      let opened = 0;
       for (const file of files) {
         try {
           const doc = await loadFileAsOpenDocument(file);
           setOpenDocs((prev) => [...prev, doc]);
           lastId = doc.id;
+          opened++;
+          storedDocs.current.set(doc.id, doc);
           void saveRecentDocument(doc).then(refreshRecent);
         } catch (e) {
           addToast('error', `Could not open ${file.name}`, (e as Error).message);
@@ -123,7 +152,7 @@ export function App() {
       if (lastId) {
         setActiveDocId(lastId);
         setActiveView('editor');
-        addToast('success', `Opened ${files.length} file${files.length > 1 ? 's' : ''}`);
+        addToast('success', `Opened ${opened} file${opened > 1 ? 's' : ''}`);
       }
     },
     [activeView, addToast, refreshRecent],
@@ -187,13 +216,25 @@ export function App() {
     setOpenDocs((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch } : d)));
   }, []);
 
-  const handleCloseDoc = useCallback((id: string) => {
-    setOpenDocs((prev) => {
-      const next = prev.filter((d) => d.id !== id);
-      if (activeDocId === id) setActiveDocId(next.length > 0 ? next[next.length - 1].id : null);
-      return next;
+  const handleCloseDoc = useCallback(async (id: string) => {
+    const doc = openDocs.find((d) => d.id === id);
+    if (!doc) return;
+    const stored = storedDocs.current.get(id) === doc && !doc.dirty ? true : await saveRecentDocument(doc);
+    if (doc.dirty) {
+      const outcome = stored
+        ? 'A copy with your changes stays in Recent files on this device.'
+        : 'Your changes will be lost.';
+      if (!window.confirm(`"${doc.name}" has changes you have not downloaded yet.\n\n${outcome}\n\nClose it?`)) return;
+    }
+    storedDocs.current.delete(id);
+    setOpenDocs((prev) => prev.filter((d) => d.id !== id));
+    setActiveDocId((active) => {
+      if (active !== id) return active;
+      const rest = openDocs.filter((d) => d.id !== id);
+      return rest.length > 0 ? rest[rest.length - 1].id : null;
     });
-  }, [activeDocId]);
+    void refreshRecent();
+  }, [openDocs, refreshRecent]);
 
   const handleNewDoc = useCallback((kind: 'docx' | 'spreadsheet' | 'markdown' | 'text') => openDocumentObj(createBlankDoc(kind)), [openDocumentObj]);
 
@@ -227,38 +268,36 @@ export function App() {
 
   // Global drag-and-drop overlay (drop any file anywhere on OpenFolio!)
   useEffect(() => {
-    let depth = 0;
-    const onEnter = (e: DragEvent) => {
-      if (!e.dataTransfer?.types?.includes('Files')) return;
-      depth++;
+    const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types?.includes('Files');
+    const hide = () => setGlobalDrag(false);
+    const onOver = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
       setGlobalDrag(true);
     };
     const onLeave = (e: DragEvent) => {
-      if (!e.dataTransfer?.types?.includes('Files')) return;
-      depth = Math.max(0, depth - 1);
-      if (depth === 0) setGlobalDrag(false);
-    };
-    const onOver = (e: DragEvent) => {
-      if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+      // No related target: the pointer left the window
+      if (!e.relatedTarget) hide();
     };
     const onDrop = (e: DragEvent) => {
-      depth = 0;
-      setGlobalDrag(false);
       // Only intercept if a nested dropzone didn't already handle it
       if (!e.defaultPrevented && e.dataTransfer?.files?.length) {
         e.preventDefault();
         void handleOpenFiles(Array.from(e.dataTransfer.files));
       }
     };
-    window.addEventListener('dragenter', onEnter);
-    window.addEventListener('dragleave', onLeave);
     window.addEventListener('dragover', onOver);
+    window.addEventListener('dragleave', onLeave);
+    window.addEventListener('dragend', hide);
     window.addEventListener('drop', onDrop);
+    // Capture phase: drop zones stop the event before it would bubble up to the window
+    window.addEventListener('drop', hide, true);
     return () => {
-      window.removeEventListener('dragenter', onEnter);
-      window.removeEventListener('dragleave', onLeave);
       window.removeEventListener('dragover', onOver);
+      window.removeEventListener('dragleave', onLeave);
+      window.removeEventListener('dragend', hide);
       window.removeEventListener('drop', onDrop);
+      window.removeEventListener('drop', hide, true);
     };
   }, [handleOpenFiles]);
 
@@ -428,7 +467,7 @@ export function App() {
 
           {activeView === 'editor' && (
             <DocumentStudioView
-              docs={openDocs} activeDocId={activeDocId} onSelectDoc={setActiveDocId} onCloseDoc={handleCloseDoc}
+              docs={openDocs} activeDocId={activeDocId} onSelectDoc={setActiveDocId} onCloseDoc={(id) => void handleCloseDoc(id)}
               onUpdateDoc={handleUpdateDoc} onOpenFiles={(f) => void handleOpenFiles(f)}
               onTriggerFilePicker={() => fileInputRef.current?.click()} onNewDoc={handleNewDoc}
               onTrySample={(k) => void handleTrySample(k)} onOpenPdfInEditor={handleOpenPdfInEditor}

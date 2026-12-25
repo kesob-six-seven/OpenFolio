@@ -99,7 +99,7 @@ No uploads. No watermarks. No sign-ups. Works offline once loaded.
 - **Collab Whiteboard** — Drawing canvas with PNG/PDF export and optional serverless WebRTC P2P sync.
 
 ### Universal Multi-Tab Document Studio
-Open multiple files side-by-side in tabs — **`.pdf`**, **`.docx`**, **`.odt`**, **`.doc`** (recovery), **`.xlsx` / `.xls` / `.csv` / `.tsv` / `.ods`** (with live `SUM`, `AVG`, `MIN`, `MAX`, `COUNT` & arithmetic formulas), **`.pptx`**, **`.md`**, **`.html`**, **`.json` / `.xml` / `.yaml` / code / `.txt`**, and **images**.
+Open multiple files side-by-side in tabs — **`.pdf`**, **`.docx`**, **`.odt`**, **`.doc`** (recovery), **`.xlsx` / `.xls` / `.csv` / `.tsv` / `.ods`** (with live formulas: `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `ROUND`, `IF`, text and cross-sheet references…), **`.pptx`**, **`.md`**, **`.html`**, **`.json` / `.xml` / `.yaml` / code / `.txt`**, and **images**.
 
 ---
 
@@ -107,10 +107,11 @@ Open multiple files side-by-side in tabs — **`.pdf`**, **`.docx`**, **`.odt`**
 
 - **Zero backend server**: Every file is processed in browser memory.
 - **Offline-ready PDF worker**: `pdf.js` worker is bundled directly in `dist/assets/`.
-- **Local recent history**: Stored only in your browser's IndexedDB (clearable anytime).
+- **Local recent history**: Stored only in your browser's IndexedDB (clearable anytime). Edits to open documents are kept there too, up to 18 MB per file.
 - **External requests only on explicit opt-in**:
   - `Searchable PDF (OCR)` / `Handwriting to PDF` downloads Tesseract language data (`~4–15 MB`) on first run.
   - `Chat with PDF (AI)` calls an external API **only** if you enter your own API key.
+  - `P2P File Share` / `Collab Whiteboard` sync contacts a public STUN server (Google) to find a direct route to your peer. Files go straight to the peer.
 
 ## Honest Format Notes
 - **PDF Editing**: Flattens annotations, whiteout boxes, signatures, and page reordering/rotation into a real PDF on save (does not reflow existing embedded PDF paragraphs).
@@ -149,10 +150,14 @@ npm run build
 npm run preview
 ```
 
+## Deploying to Vercel
+
+`vercel.json` holds all the settings (Vite build, `dist` output, app routes, caching and security headers), so no dashboard changes are needed. A push to the production branch updates the live link; pushes to other branches get their own preview link.
+
 ## Tech Stack
 - **UI**: React 18, TypeScript 5, Vite 6, Tailwind CSS 3, Lucide Icons
-- **PDF**: `pdf-lib`, `pdfjs-dist`, `@pdfsmaller/pdf-encrypt-lite`, `html2canvas`
-- **Office & Docs**: `@tiptap/react`, `mammoth`, `docx`, `xlsx` (SheetJS), `jszip`, `marked`, `dompurify`
+- **PDF**: `pdf-lib`, `pdfjs-dist`, `@pdfsmaller/pdf-encrypt-lite`, `@cantoo/pdf-lib` (opening password-protected files), `html2canvas`
+- **Office & Docs**: `@tiptap/react`, `mammoth`, `docx`, SheetJS (via `@e965/xlsx`), `jszip`, `marked`, `dompurify`
 - **OCR & P2P**: `tesseract.js`, WebRTC DataChannels, Web Crypto API
 
 ## License

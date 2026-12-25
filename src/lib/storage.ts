@@ -23,14 +23,25 @@ interface StoredRecord extends RecentFileMeta {
   doc: OpenDocument;
 }
 
-export async function saveRecentDocument(doc: OpenDocument): Promise<void> {
+/** Resolves only when the browser has really written the data */
+function finished(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/** Keeps a private copy of the document, including edits. Returns whether it was stored. */
+export async function saveRecentDocument(doc: OpenDocument): Promise<boolean> {
   try {
     // Skip storing files larger than 18MB in IndexedDB to stay polite with browser quotas
     const byteSize = doc.bytes?.byteLength ?? doc.originalSize ?? 0;
-    if (byteSize > 18 * 1024 * 1024) return;
+    if (byteSize > 18 * 1024 * 1024) return false;
 
     const db = await openDb();
     const tx = db.transaction(STORE_RECENT, 'readwrite');
+    const done = finished(tx);
     const store = tx.objectStore(STORE_RECENT);
 
     const record: StoredRecord = {
@@ -43,26 +54,25 @@ export async function saveRecentDocument(doc: OpenDocument): Promise<void> {
       doc: {
         ...doc,
         bytes: doc.bytes ? new Uint8Array(doc.bytes) : undefined,
+        // The undo history is only useful while the document is open
+        pdfState: doc.pdfState && { ...doc.pdfState, history: [], future: [] },
       },
     };
     store.put(record);
 
     // Prune oldest records past MAX_RECENT
-    await new Promise<void>((res, rej) => {
-      const getAll = store.getAll();
-      getAll.onsuccess = () => {
-        const list = (getAll.result as StoredRecord[]).sort((a, b) => b.updatedAt - a.updatedAt);
-        for (const old of list.slice(MAX_RECENT)) {
-          store.delete(old.id);
-        }
-        res();
-      };
-      getAll.onerror = () => rej(getAll.error);
-    });
+    const getAll = store.getAll();
+    getAll.onsuccess = () => {
+      const list = (getAll.result as StoredRecord[]).sort((a, b) => b.updatedAt - a.updatedAt);
+      for (const old of list.slice(MAX_RECENT)) store.delete(old.id);
+    };
+    await done;
 
     db.close();
+    return true;
   } catch {
-    // IndexedDB unavailable (private mode, quota) — fail silently
+    // IndexedDB unavailable (private mode, quota)
+    return false;
   }
 }
 
@@ -107,6 +117,7 @@ export async function deleteRecentDocument(id: string): Promise<void> {
     const db = await openDb();
     const tx = db.transaction(STORE_RECENT, 'readwrite');
     tx.objectStore(STORE_RECENT).delete(id);
+    await finished(tx);
     db.close();
   } catch {
     // ignore
@@ -118,6 +129,7 @@ export async function clearRecentDocuments(): Promise<void> {
     const db = await openDb();
     const tx = db.transaction(STORE_RECENT, 'readwrite');
     tx.objectStore(STORE_RECENT).clear();
+    await finished(tx);
     db.close();
   } catch {
     // ignore

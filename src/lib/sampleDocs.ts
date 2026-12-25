@@ -267,7 +267,7 @@ export function createBlankDoc(kind: 'docx' | 'spreadsheet' | 'markdown' | 'text
       mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       originalSize: 0,
       html: '<h1>Untitled Document</h1><p>Start writing here...</p>',
-      dirty: true,
+      dirty: false,
       updatedAt: Date.now(),
     };
   }
@@ -285,7 +285,7 @@ export function createBlankDoc(kind: 'docx' | 'spreadsheet' | 'markdown' | 'text
           rows: Array.from({ length: 12 }, () => Array(6).fill('')),
         },
       ],
-      dirty: true,
+      dirty: false,
       updatedAt: Date.now(),
     };
   }
@@ -298,7 +298,7 @@ export function createBlankDoc(kind: 'docx' | 'spreadsheet' | 'markdown' | 'text
       mimeType: 'text/markdown',
       originalSize: 0,
       text: `# Untitled Notes\n\nWrite Markdown here and see a **live preview** side-by-side.\n\n- [x] Edit smoothly\n- [ ] Export to PDF, HTML, DOCX, or Markdown\n\n| Column A | Column B |\n| --- | --- |\n| Value 1 | Value 2 |\n`,
-      dirty: true,
+      dirty: false,
       updatedAt: Date.now(),
     };
   }
@@ -310,7 +310,7 @@ export function createBlankDoc(kind: 'docx' | 'spreadsheet' | 'markdown' | 'text
     mimeType: 'text/plain',
     originalSize: 0,
     text: '',
-    dirty: true,
+    dirty: false,
     updatedAt: Date.now(),
   };
 }

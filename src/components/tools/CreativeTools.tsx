@@ -30,8 +30,10 @@ import {
   transformPdfColours,
   type PdfFormFieldInfo,
 } from '../../lib/pdfAdvanced';
-import { compressPdf, imagesToPdf } from '../../lib/pdfTools';
-import { downloadBlob, downloadBytes, downloadText, fileToUint8Array, formatBytes, stripExtension, uid } from '../../lib/format';
+import { compressPdf, embedAnyImage, imagesToPdf } from '../../lib/pdfTools';
+import { openPdf } from '../../lib/pdfLoad';
+import { drawTextLine, drawUpright, wrapText } from '../../lib/pdfText';
+import { downloadBlob, downloadBytes, downloadText, fileToDataUrl, fileToUint8Array, formatBytes, loadImage, sanitizeFilename, stripExtension, uid, uniqueName } from '../../lib/format';
 import { DropZone } from '../ui/DropZone';
 import { ToolIcon } from './ToolIcon';
 
@@ -42,6 +44,22 @@ interface CreativeToolsProps {
   onToast: (type: 'success' | 'error' | 'info' | 'warning', title: string, desc?: string) => void;
 }
 
+const LATEX_ESCAPES: Record<string, string> = {
+  '\\': '\\textbackslash{}', '{': '\\{', '}': '\\}', '$': '\\$', '&': '\\&', '%': '\\%', '#': '\\#', '_': '\\_',
+  '~': '\\textasciitilde{}', '^': '\\textasciicircum{}',
+};
+const escapeLatex = (text: string) => text.replace(/[\\{}$&%#_~^]/g, (c) => LATEX_ESCAPES[c]);
+/** Keeps line breaks; blank lines start a new paragraph (LaTeX rejects "\\\\" on an empty line) */
+const latexParagraphs = (text: string) =>
+  text.split(/\n\s*\n/).map((para) => para.trim().split('\n').map(escapeLatex).join('\\\\\n')).filter(Boolean).join('\n\n');
+
+/** Pointer position in canvas pixels, whatever size the canvas is displayed at */
+const canvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const c = e.currentTarget;
+  const r = c.getBoundingClientRect();
+  return { x: ((e.clientX - r.left) * c.width) / r.width, y: ((e.clientY - r.top) * c.height) / r.height };
+};
+
 export const CreativeTools: React.FC<CreativeToolsProps> = ({
   tool,
   onBack,
@@ -49,6 +67,18 @@ export const CreativeTools: React.FC<CreativeToolsProps> = ({
   onToast,
 }) => {
   const [busy, setBusy] = useState(false);
+
+  /** Runs a task with the busy state on, and reports any failure to the user */
+  const run = async (failTitle: string, task: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await task();
+    } catch (e) {
+      onToast('error', failTitle, (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   // Shared PDF state
   const [pdfName, setPdfName] = useState('');
@@ -127,11 +157,10 @@ export const CreativeTools: React.FC<CreativeToolsProps> = ({
   const [imgResults, setImgResults] = useState<{ name: string; origSize: number; newSize: number; dataUrl: string; bytes: Uint8Array; width: number; height: number }[]>([]);
 
   useEffect(() => {
+    const video = videoRef.current;
     return () => {
       window.speechSynthesis?.cancel();
-      if (videoRef.current?.srcObject) {
-        (videoRef.current.srcObject as MediaStream).getTracks().forEach((t) => t.stop());
-      }
+      if (video?.srcObject) (video.srcObject as MediaStream).getTracks().forEach((t) => t.stop());
       recogRef.current?.stop();
     };
   }, []);
@@ -184,14 +213,20 @@ export const CreativeTools: React.FC<CreativeToolsProps> = ({
     onToast('success', 'Captured scan page');
   };
 
-  const addScanFiles = async (files: File[]) => {
-    for (const f of files) {
-      const url = await new Promise<string>((res) => { const r = new FileReader(); r.onload = () => res(r.result as string); r.readAsDataURL(f); });
-      const img = await new Promise<HTMLImageElement>((res) => { const i = new Image(); i.onload = () => res(i); i.src = url; });
-      const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight; c.getContext('2d')!.drawImage(img, 0, 0);
-      setScans((s) => [...s, { id: uid('sc'), url: applyScanFilter(c, scanFilter), enhanced: true }]);
-    }
-  };
+  const addScanFiles = (files: File[]) =>
+    run('Could not add photo', async () => {
+      for (const f of files) {
+        const img = await loadImage(await fileToDataUrl(f), f.name);
+        const c = document.createElement('canvas');
+        c.width = img.naturalWidth;
+        c.height = img.naturalHeight;
+        const ctx = c.getContext('2d')!;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, 0, 0);
+        setScans((prev) => [...prev, { id: uid('sc'), url: applyScanFilter(c, scanFilter), enhanced: true }]);
+      }
+    });
 
   /* ---- Thumbmark ---- */
   const processThumbmark = (src: string, thresh: number, ink: string) => {
@@ -210,13 +245,18 @@ export const CreativeTools: React.FC<CreativeToolsProps> = ({
       for (let i = 0; i < d.length; i += 4) {
         const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
         if (lum < thresh) {
-          d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = Math.min(255, (thresh - lum) * 3.5);
+          d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = Math.min(d[i + 3], (thresh - lum) * 3.5);
         } else {
           d[i + 3] = 0;
         }
       }
       ctx.putImageData(id, 0, 0);
       setThumbOut(c.toDataURL('image/png'));
+    };
+    img.onerror = () => {
+      setThumbSrc(null);
+      setThumbOut(null);
+      onToast('error', 'Could not read this image');
     };
     img.src = src;
   };
@@ -254,6 +294,8 @@ export const CreativeTools: React.FC<CreativeToolsProps> = ({
         }
       };
 
+      // The page must not be drawn before the handwriting font has arrived
+      await document.fonts.load(`44px "${hwFont}"`, hwText);
       const tmpC = document.createElement('canvas');
       const tmpCtx = tmpC.getContext('2d')!;
       tmpCtx.font = `44px "${hwFont}", cursive`;
@@ -262,11 +304,16 @@ export const CreativeTools: React.FC<CreativeToolsProps> = ({
       for (const para of hwText.split('\n')) {
         if (!para.trim()) { lines.push(''); continue; }
         let cur = '';
-        for (const word of para.split(/\s+/)) {
+        for (const word of para.trim().split(/\s+/)) {
           const test = cur ? `${cur} ${word}` : word;
-          if (tmpCtx.measureText(test).width > w - marginX - 90 && cur) {
-            lines.push(cur); cur = word;
-          } else cur = test;
+          if (tmpCtx.measureText(test).width <= w - marginX - 90) { cur = test; continue; }
+          if (cur) lines.push(cur);
+          cur = '';
+          // Break words that are wider than the page
+          for (const ch of Array.from(word)) {
+            if (cur && tmpCtx.measureText(cur + ch).width > w - marginX - 90) { lines.push(cur); cur = ''; }
+            cur += ch;
+          }
         }
         if (cur) lines.push(cur);
       }
@@ -295,93 +342,100 @@ export const CreativeTools: React.FC<CreativeToolsProps> = ({
   };
 
   /* ---- Redact PDF ---- */
-  const loadRedactPdf = async (files: File[]) => {
-    const f = files[0];
-    if (!f) return;
-    const bytes = await fileToUint8Array(f);
-    setPdfBytes(bytes); setPdfName(f.name); setRedactBoxes(new Map()); setRedactPage(1);
+  const showRedactPage = async (bytes: Uint8Array, p: number) => {
     const pdf = await loadPdfDocument(bytes);
-    setRedactPageCount(pdf.numPages);
-    const { canvas } = await renderPdfPageToCanvas(pdf, 1, { scale: 1.25, background: '#ffffff' });
-    setRedactPageUrl(canvas.toDataURL('image/png'));
-    await pdf.destroy();
-  };
-
-  const switchRedactPage = async (p: number) => {
-    if (!pdfBytes) return;
-    setRedactPage(p);
-    const pdf = await loadPdfDocument(pdfBytes);
-    const { canvas } = await renderPdfPageToCanvas(pdf, p, { scale: 1.25, background: '#ffffff' });
-    setRedactPageUrl(canvas.toDataURL('image/png'));
-    await pdf.destroy();
-  };
-
-  /* ---- Resume PDF & LaTeX ---- */
-  const exportResumePdf = async () => {
-    setBusy(true);
     try {
-      const doc = await PDFDocument.create();
-      const page = doc.addPage([595.28, 841.89]);
-      const bold = await doc.embedFont(StandardFonts.HelveticaBold);
-      const reg = await doc.embedFont(StandardFonts.Helvetica);
-      const accent = resume.template === 'modern' ? rgb(0.06, 0.46, 0.43) : rgb(0.12, 0.12, 0.15);
-
-      if (resume.template === 'modern') {
-        page.drawRectangle({ x: 0, y: 742, width: 595.28, height: 100, color: accent });
-      }
-      const inkTitle = resume.template === 'modern' ? rgb(1, 1, 1) : rgb(0.08, 0.08, 0.1);
-      page.drawText(resume.name.replace(/[^\x20-\x7E]/g, ''), { x: 48, y: 794, size: 24, font: bold, color: inkTitle });
-      page.drawText(resume.role.replace(/[^\x20-\x7E]/g, ''), { x: 48, y: 772, size: 12, font: reg, color: inkTitle });
-      page.drawText(`${resume.email} | ${resume.phone} | ${resume.location}`.replace(/[^\x20-\x7E]/g, ''), { x: 48, y: 753, size: 9.5, font: reg, color: inkTitle });
-
-      let y = 708;
-      const drawSection = (heading: string, content: string) => {
-        page.drawText(heading.toUpperCase(), { x: 48, y, size: 10.5, font: bold, color: accent });
-        y -= 6;
-        page.drawLine({ start: { x: 48, y }, end: { x: 547, y }, thickness: 1, color: accent });
-        y -= 16;
-        for (const para of content.split('\n')) {
-          if (!para.trim()) { y -= 8; continue; }
-          let cur = '';
-          for (const word of para.replace(/[^\x20-\x7E]/g, ' ').split(/\s+/)) {
-            const test = cur ? `${cur} ${word}` : word;
-            if (reg.widthOfTextAtSize(test, 10) > 496 && cur) {
-              page.drawText(cur, { x: 48, y, size: 10, font: reg, color: rgb(0.2, 0.2, 0.22) });
-              y -= 14; cur = word;
-            } else cur = test;
-          }
-          if (cur) { page.drawText(cur, { x: 48, y, size: 10, font: reg, color: rgb(0.2, 0.2, 0.22) }); y -= 14; }
-        }
-        y -= 14;
-      };
-      drawSection('Summary', resume.summary);
-      drawSection('Experience', resume.experience);
-      drawSection('Education', resume.education);
-      drawSection('Skills', resume.skills);
-      downloadBytes(await doc.save({ useObjectStreams: true }), `${resume.name.replace(/\s+/g, '_')}_Resume.pdf`, 'application/pdf');
-      onToast('success', 'Resume PDF downloaded!');
+      const { canvas } = await renderPdfPageToCanvas(pdf, p, { scale: 1.25, background: '#ffffff' });
+      setRedactPage(p);
+      setRedactPageCount(pdf.numPages);
+      setRedactPageUrl(canvas.toDataURL('image/png'));
     } finally {
-      setBusy(false);
+      await pdf.destroy();
     }
   };
+
+  const loadRedactPdf = (files: File[]) =>
+    run('Could not open PDF', async () => {
+      const bytes = await fileToUint8Array(files[0]);
+      await showRedactPage(bytes, 1);
+      setPdfBytes(bytes); setPdfName(files[0].name); setRedactBoxes(new Map());
+    });
+
+  const switchRedactPage = (p: number) =>
+    run('Could not show this page', async () => {
+      if (pdfBytes) await showRedactPage(pdfBytes, p);
+    });
+
+  /* ---- Resume PDF & LaTeX ---- */
+  const exportResumePdf = () =>
+    run('Failed to create resume PDF', async () => {
+      const doc = await PDFDocument.create();
+      const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+      const reg = await doc.embedFont(StandardFonts.Helvetica);
+      const modern = resume.template === 'modern';
+      const accent = modern ? rgb(0.06, 0.46, 0.43) : rgb(0.12, 0.12, 0.15);
+      const ink = rgb(0.2, 0.2, 0.22);
+      const [pageW, pageH, left, textW] = [595.28, 841.89, 48, 499];
+      let page = doc.addPage([pageW, pageH]);
+
+      const contact = [resume.email, resume.phone, resume.location].filter((v) => v.trim()).join(' | ');
+      const header = [
+        ...wrapText(resume.name, bold, 24, textW).map((text) => ({ text, size: 24, font: bold, step: 24 })),
+        ...wrapText(resume.role, reg, 12, textW).map((text) => ({ text, size: 12, font: reg, step: 19 })),
+        ...wrapText(contact, reg, 9.5, textW).map((text) => ({ text, size: 9.5, font: reg, step: 17 })),
+      ].filter((l) => l.text);
+      const headerH = 38 + header.reduce((sum, l) => sum + l.step, 0);
+      if (modern) page.drawRectangle({ x: 0, y: pageH - headerH, width: pageW, height: headerH, color: accent });
+      let y = pageH - 22;
+      for (const l of header) {
+        y -= l.step;
+        await drawTextLine(page, l.text, { x: left, y, size: l.size, font: l.font, color: modern ? rgb(1, 1, 1) : rgb(0.08, 0.08, 0.1) });
+      }
+      y = pageH - headerH - 32;
+
+      const need = (space: number) => {
+        if (y - space >= 48) return;
+        page = doc.addPage([pageW, pageH]);
+        y = pageH - 60;
+      };
+      const sections = [
+        ['Summary', resume.summary], ['Experience', resume.experience], ['Education', resume.education], ['Skills', resume.skills],
+      ].filter(([, content]) => content.trim());
+      for (const [heading, content] of sections) {
+        need(52);
+        page.drawText(heading.toUpperCase(), { x: left, y, size: 10.5, font: bold, color: accent });
+        y -= 6;
+        page.drawLine({ start: { x: left, y }, end: { x: left + textW, y }, thickness: 1, color: accent });
+        y -= 16;
+        for (const line of wrapText(content, reg, 10, textW)) {
+          if (!line) { y -= 8; continue; }
+          need(0);
+          await drawTextLine(page, line, { x: left, y, size: 10, font: reg, color: ink });
+          y -= 14;
+        }
+        y -= 14;
+      }
+      downloadBytes(await doc.save({ useObjectStreams: true }), `${sanitizeFilename(resume.name.trim().replace(/\s+/g, '_'))}_Resume.pdf`, 'application/pdf');
+      onToast('success', 'Resume PDF downloaded!');
+    });
 
   const exportResumeTex = () => {
     const tex = `\\documentclass[11pt,a4paper]{article}
 \\usepackage[margin=0.7in]{geometry}
 \\begin{document}
-{\\Huge \\textbf{${resume.name}}}\\\\
-{\\large ${resume.role}}\\\\
-${resume.email} $|$ ${resume.phone} $|$ ${resume.location}
+{\\Huge \\textbf{${escapeLatex(resume.name)}}}\\\\
+{\\large ${escapeLatex(resume.role)}}\\\\
+${escapeLatex(resume.email)} $|$ ${escapeLatex(resume.phone)} $|$ ${escapeLatex(resume.location)}
 \\section*{Summary}
-${resume.summary}
+${escapeLatex(resume.summary)}
 \\section*{Experience}
-${resume.experience.replace(/\n/g, '\\\\\n')}
+${latexParagraphs(resume.experience)}
 \\section*{Education}
-${resume.education}
+${escapeLatex(resume.education)}
 \\section*{Skills}
-${resume.skills}
+${escapeLatex(resume.skills)}
 \\end{document}`;
-    downloadText(tex, `${resume.name.replace(/\s+/g, '_')}_Resume.tex`, 'text/plain;charset=utf-8');
+    downloadText(tex, `${sanitizeFilename(resume.name.trim().replace(/\s+/g, '_'))}_Resume.tex`, 'text/plain;charset=utf-8');
     onToast('success', 'Exported LaTeX (.tex) source');
   };
 
@@ -416,7 +470,18 @@ ${resume.skills}
       setRecording(false);
       return;
     }
-    const SR = (window as unknown as { SpeechRecognition?: new () => { continuous: boolean; interimResults: boolean; lang: string; onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; onend: () => void; start: () => void; stop: () => void }; webkitSpeechRecognition?: new () => { continuous: boolean; interimResults: boolean; lang: string; onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; onend: () => void; start: () => void; stop: () => void } }).SpeechRecognition || (window as unknown as { webkitSpeechRecognition?: new () => { continuous: boolean; interimResults: boolean; lang: string; onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; onend: () => void; start: () => void; stop: () => void } }).webkitSpeechRecognition;
+    interface Recognition {
+      continuous: boolean;
+      interimResults: boolean;
+      lang: string;
+      onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+      onerror: (e: { error: string }) => void;
+      onend: () => void;
+      start: () => void;
+      stop: () => void;
+    }
+    const speech = window as unknown as { SpeechRecognition?: new () => Recognition; webkitSpeechRecognition?: new () => Recognition };
+    const SR = speech.SpeechRecognition || speech.webkitSpeechRecognition;
     if (!SR) {
       onToast('warning', 'Speech Recognition not supported in this browser', 'Try Chrome/Edge or paste/type your transcript below.');
       return;
@@ -425,10 +490,16 @@ ${resume.skills}
     r.continuous = true;
     r.interimResults = true;
     r.lang = 'en-US';
+    // Continue after what is already there instead of replacing it
+    const before = transcript.trim() ? `${transcript.trim()} ` : '';
     r.onresult = (ev) => {
-      let out = '';
+      let out = before;
       for (let i = 0; i < ev.results.length; i++) out += ev.results[i][0].transcript + ' ';
       setTranscript(out.trim());
+    };
+    r.onerror = (ev) => {
+      if (ev.error === 'no-speech' || ev.error === 'aborted') return;
+      onToast('error', 'Dictation stopped', ev.error === 'not-allowed' ? 'Microphone access was not allowed.' : `Reason: ${ev.error}`);
     };
     r.onend = () => setRecording(false);
     r.start();
@@ -484,11 +555,12 @@ ${resume.skills}
                 <div className="flex justify-between items-center">
                   <span className="text-sm font-semibold">{scans.length} scanned page(s)</span>
                   <button
-                    onClick={async () => {
+                    disabled={busy}
+                    onClick={() => void run('Could not create PDF', async () => {
                       const bytes = await imagesToPdf(scans.map((s) => ({ id: s.id, name: s.id, dataUrl: s.url, width: 1200, height: 1600, rotation: 0, size: 1 })), { pageSize: 'a4', orientation: 'auto', marginPt: 16, fitMode: 'contain', quality: 0.88 });
                       downloadBytes(bytes, 'scanned_document.pdf', 'application/pdf');
                       onToast('success', 'Saved scanned PDF');
-                    }}
+                    })}
                     className="btn-primary py-1.5 text-xs"
                   >
                     <Download className="h-3.5 w-3.5" /> Export Scanned PDF
@@ -510,7 +582,7 @@ ${resume.skills}
         {/* WORKFLOW BUILDER */}
         {tool.id === 'workflow-builder' && (
           <div className="space-y-4">
-            <DropZone onFiles={async (f) => { setPdfBytes(await fileToUint8Array(f[0])); setPdfName(f[0].name); }} compact={!!pdfBytes} accept=".pdf,application/pdf" title={pdfName ? `Loaded: ${pdfName}` : 'Drop a PDF to run your pipeline'} subtitle="Chain operations in order — executes 100% locally" />
+            <DropZone onFiles={(f) => void run('Could not read file', async () => { setPdfBytes(await fileToUint8Array(f[0])); setPdfName(f[0].name); })} compact={!!pdfBytes} accept=".pdf,application/pdf" title={pdfName ? `Loaded: ${pdfName}` : 'Drop a PDF to run your pipeline'} subtitle="Chain operations in order — executes 100% locally" />
             <div className="panel p-5 space-y-3">
               <div className="flex flex-wrap gap-1.5 text-xs">
                 <span className="label-sm mr-2 self-center">Add step:</span>
@@ -541,7 +613,7 @@ ${resume.skills}
         {/* SIGN PDF */}
         {tool.id === 'sign-pdf' && (
           <div className="space-y-4">
-            <DropZone onFiles={async (f) => { setPdfBytes(await fileToUint8Array(f[0])); setPdfName(f[0].name); }} compact={!!pdfBytes} accept=".pdf,application/pdf" title={pdfName ? `Loaded: ${pdfName}` : 'Drop a PDF to sign'} subtitle="Or create your signature and open directly in PDF Editor to position anywhere" />
+            <DropZone onFiles={(f) => void run('Could not read file', async () => { setPdfBytes(await fileToUint8Array(f[0])); setPdfName(f[0].name); })} compact={!!pdfBytes} accept=".pdf,application/pdf" title={pdfName ? `Loaded: ${pdfName}` : 'Drop a PDF to sign'} subtitle="Or create your signature and open directly in PDF Editor to position anywhere" />
             <div className="panel p-5 space-y-4">
               <div className="flex gap-2 text-xs">
                 <button onClick={() => setSigMode('draw')} className={`rounded-lg border px-3 py-1.5 font-medium ${sigMode === 'draw' ? 'border-accent bg-accent-soft text-accent' : 'border-line bg-canvas'}`}>Draw Signature</button>
@@ -554,9 +626,10 @@ ${resume.skills}
                     width={500}
                     height={160}
                     style={{ touchAction: 'none' }}
-                    onPointerDown={(e) => { const c = sigCanvasRef.current!; const ctx = c.getContext('2d')!; const r = c.getBoundingClientRect(); sigDown.current = true; ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(e.clientX - r.left, e.clientY - r.top); }}
-                    onPointerMove={(e) => { if (!sigDown.current) return; const c = sigCanvasRef.current!; const ctx = c.getContext('2d')!; const r = c.getBoundingClientRect(); ctx.lineTo(e.clientX - r.left, e.clientY - r.top); ctx.stroke(); }}
+                    onPointerDown={(e) => { const ctx = e.currentTarget.getContext('2d')!; const pt = canvasPoint(e); e.currentTarget.setPointerCapture(e.pointerId); sigDown.current = true; ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(pt.x, pt.y); }}
+                    onPointerMove={(e) => { if (!sigDown.current) return; const ctx = e.currentTarget.getContext('2d')!; const pt = canvasPoint(e); ctx.lineTo(pt.x, pt.y); ctx.stroke(); }}
                     onPointerUp={() => { sigDown.current = false; }}
+                    onPointerCancel={() => { sigDown.current = false; }}
                     className="w-full cursor-crosshair"
                   />
                 </div>
@@ -569,13 +642,21 @@ ${resume.skills}
               <div className="flex flex-wrap gap-2">
                 {sigMode === 'draw' && <button onClick={() => sigCanvasRef.current?.getContext('2d')?.clearRect(0, 0, 500, 160)} className="btn-secondary text-xs">Clear</button>}
                 <button
-                  onClick={async () => {
+                  onClick={() => void run('Could not sign PDF', async () => {
                     let dataUrl = '';
                     if (sigMode === 'draw' && sigCanvasRef.current) {
-                      dataUrl = sigCanvasRef.current.toDataURL('image/png');
+                      const c = sigCanvasRef.current;
+                      const drawn = c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data.some((v, i) => i % 4 === 3 && v > 0);
+                      if (!drawn) { onToast('warning', 'Draw your signature first'); return; }
+                      dataUrl = c.toDataURL('image/png');
                     } else {
-                      const c = document.createElement('canvas'); c.width = 500; c.height = 140;
-                      const ctx = c.getContext('2d')!; ctx.font = '72px "Caveat", cursive'; ctx.fillStyle = '#0f172a'; ctx.fillText(typedSig, 20, 95);
+                      if (!typedSig.trim()) { onToast('warning', 'Type your name first'); return; }
+                      const font = '72px "Caveat", cursive';
+                      await document.fonts.load(font, typedSig);
+                      const c = document.createElement('canvas');
+                      const ctx = c.getContext('2d')!; ctx.font = font;
+                      c.width = Math.ceil(ctx.measureText(typedSig).width) + 40; c.height = 140;
+                      ctx.font = font; ctx.fillStyle = '#0f172a'; ctx.fillText(typedSig, 20, 95);
                       dataUrl = c.toDataURL('image/png');
                     }
                     if (!pdfBytes) {
@@ -583,15 +664,18 @@ ${resume.skills}
                       onToast('success', 'Saved signature PNG');
                       return;
                     }
-                    const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
-                    const pngBytes = new Uint8Array(await (await fetch(dataUrl)).arrayBuffer());
-                    const emb = await doc.embedPng(pngBytes);
+                    const doc = await openPdf(pdfBytes);
+                    const image = await embedAnyImage(doc, dataUrl);
                     const last = doc.getPages()[doc.getPageCount() - 1];
-                    last.drawImage(emb, { x: last.getWidth() - 210, y: 48, width: 170, height: 54 });
-                    const out = await doc.save({ useObjectStreams: true });
-                    downloadBytes(out, `${stripExtension(pdfName)}_signed.pdf`, 'application/pdf');
+                    await drawUpright(last, ({ width: pageW }) => {
+                      const fit = Math.min(Math.min(170, pageW * 0.4) / image.width, 60 / image.height);
+                      const [w, h] = [image.width * fit, image.height * fit];
+                      last.drawImage(image, { x: pageW - w - 40, y: 48, width: w, height: h });
+                    });
+                    downloadBytes(await doc.save({ useObjectStreams: true }), `${stripExtension(pdfName)}_signed.pdf`, 'application/pdf');
                     onToast('success', 'Signed PDF downloaded!');
-                  }}
+                  })}
+                  disabled={busy}
                   className="btn-primary text-xs"
                 >
                   <Download className="h-3.5 w-3.5" /> {pdfBytes ? 'Stamp Last Page & Download' : 'Download Signature PNG'}
@@ -605,7 +689,7 @@ ${resume.skills}
         {/* THUMBMARK MAKER */}
         {tool.id === 'thumbmark-maker' && (
           <div className="space-y-4">
-            <DropZone onFiles={(f) => { const r = new FileReader(); r.onload = () => setThumbSrc(r.result as string); r.readAsDataURL(f[0]); }} compact={!!thumbSrc} accept="image/*" title="Upload a thumbprint photo" subtitle="Removes background into a crisp transparent PNG for official forms" />
+            <DropZone onFiles={(f) => void run('Could not read file', async () => setThumbSrc(await fileToDataUrl(f[0])))} compact={!!thumbSrc} accept="image/*" title="Upload a thumbprint photo" subtitle="Removes background into a crisp transparent PNG for official forms" />
             {thumbSrc && (
               <div className="panel p-5 space-y-4">
                 <div className="flex flex-wrap items-center gap-4 text-xs">
@@ -644,12 +728,13 @@ ${resume.skills}
           <div className="space-y-4">
             {tool.id === 'pdf-to-handwriting' && (
               <DropZone
-                onFiles={async (f) => {
-                  const bytes = await fileToUint8Array(f[0]);
-                  const ex = await extractFullPdfText(bytes);
-                  setHwText(ex.pages.map((p) => p.text).join('\n\n'));
+                onFiles={(f) => void run('Could not read PDF', async () => {
+                  const ex = await extractFullPdfText(await fileToUint8Array(f[0]));
+                  const text = ex.pages.map((p) => p.text).join('\n\n').trim();
+                  if (!text) { onToast('warning', 'No text found in this PDF', 'It looks scanned. Run Searchable PDF (OCR) first.'); return; }
+                  setHwText(text);
                   onToast('success', `Extracted text from ${ex.pages.length} page(s)`);
-                }}
+                })}
                 compact
                 accept=".pdf,application/pdf"
                 title="Drop a PDF to load its text"
@@ -691,16 +776,16 @@ ${resume.skills}
         {tool.id === 'fill-form' && (
           <div className="space-y-4">
             <DropZone
-              onFiles={async (f) => {
+              onFiles={(f) => void run('Could not read this form', async () => {
                 const bytes = await fileToUint8Array(f[0]);
-                setPdfBytes(bytes); setPdfName(f[0].name);
                 const fields = await readPdfFormFields(bytes);
+                setPdfBytes(bytes); setPdfName(f[0].name);
                 setFormFields(fields);
                 const init: Record<string, string | boolean> = {};
                 fields.forEach((fd) => { init[fd.name] = fd.value; });
                 setFormValues(init);
-                onToast('info', `Found ${fields.length} interactive field(s)`);
-              }}
+                onToast('info', fields.length ? `Found ${fields.length} fillable field(s)` : 'No fillable fields in this PDF');
+              })}
               compact={!!pdfBytes}
               accept=".pdf,application/pdf"
               title={pdfName ? `Loaded: ${pdfName}` : 'Drop a fillable PDF form'}
@@ -723,8 +808,11 @@ ${resume.skills}
                             <input type="checkbox" checked={Boolean(formValues[fd.name])} onChange={(e) => setFormValues({ ...formValues, [fd.name]: e.target.checked })} className="h-4 w-4 accent-[#0f766e]" />
                           ) : fd.type === 'dropdown' ? (
                             <select value={String(formValues[fd.name] || '')} onChange={(e) => setFormValues({ ...formValues, [fd.name]: e.target.value })} className="input-field w-full">
+                              <option value="">— none —</option>
                               {(fd.options || []).map((o) => <option key={o} value={o}>{o}</option>)}
                             </select>
+                          ) : fd.type === 'multiline' ? (
+                            <textarea rows={3} value={String(formValues[fd.name] || '')} onChange={(e) => setFormValues({ ...formValues, [fd.name]: e.target.value })} className="input-field w-full" />
                           ) : (
                             <input value={String(formValues[fd.name] || '')} onChange={(e) => setFormValues({ ...formValues, [fd.name]: e.target.value })} className="input-field w-full" />
                           )}
@@ -736,11 +824,13 @@ ${resume.skills}
                       Flatten answers permanently so every viewer displays them
                     </label>
                     <button
-                      onClick={async () => {
-                        const out = await fillPdfFormFields(pdfBytes, formValues, flattenForm);
-                        downloadBytes(out, `${stripExtension(pdfName)}_filled.pdf`, 'application/pdf');
-                        onToast('success', 'Saved filled PDF form!');
-                      }}
+                      onClick={() => void run('Could not fill this form', async () => {
+                        const { bytes, failed } = await fillPdfFormFields(pdfBytes, formValues, flattenForm);
+                        downloadBytes(bytes, `${stripExtension(pdfName)}_filled.pdf`, 'application/pdf');
+                        if (failed.length > 0) onToast('warning', 'Saved, but some answers could not be written', failed.join(', '));
+                        else onToast('success', 'Saved filled PDF form!');
+                      })}
+                      disabled={busy}
                       className="btn-primary"
                     >
                       <Download className="h-4 w-4" /> Save Filled PDF
@@ -760,21 +850,19 @@ ${resume.skills}
               <div className="panel p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2">
-                    <button onClick={() => void switchRedactPage(Math.max(1, redactPage - 1))} disabled={redactPage <= 1} className="btn-secondary py-1 px-2 text-xs">Prev</button>
+                    <button onClick={() => void switchRedactPage(Math.max(1, redactPage - 1))} disabled={busy || redactPage <= 1} className="btn-secondary py-1 px-2 text-xs">Prev</button>
                     <span>Page {redactPage} / {redactPageCount}</span>
-                    <button onClick={() => void switchRedactPage(Math.min(redactPageCount, redactPage + 1))} disabled={redactPage >= redactPageCount} className="btn-secondary py-1 px-2 text-xs">Next</button>
+                    <button onClick={() => void switchRedactPage(Math.min(redactPageCount, redactPage + 1))} disabled={busy || redactPage >= redactPageCount} className="btn-secondary py-1 px-2 text-xs">Next</button>
                     <button onClick={() => setRedactBoxes((m) => { const n = new Map(m); n.delete(redactPage); return n; })} className="btn-ghost py-1 text-xs text-rose-500">Clear Page Boxes</button>
                   </div>
                   <button
-                    onClick={async () => {
-                      if (!pdfBytes) return;
-                      setBusy(true);
-                      try {
+                    onClick={() => void run('Redaction failed', async () => {
+                        if (!pdfBytes) return;
+                        if (redactBoxes.size === 0) { onToast('warning', 'Draw at least one box first'); return; }
                         const out = await permanentlyRedactBoxes(pdfBytes, redactBoxes);
                         downloadBytes(out, `${stripExtension(pdfName)}_redacted.pdf`, 'application/pdf');
                         onToast('success', 'Permanently redacted PDF saved!', 'Underlying text is completely unrecoverable.');
-                      } finally { setBusy(false); }
-                    }}
+                    })}
                     disabled={busy}
                     className="btn-primary py-1.5 text-xs"
                   >
@@ -786,6 +874,7 @@ ${resume.skills}
                     className="relative mx-auto w-fit cursor-crosshair select-none shadow-paper"
                     style={{ touchAction: 'none' }}
                     onPointerDown={(e) => {
+                      e.currentTarget.setPointerCapture(e.pointerId);
                       const r = e.currentTarget.getBoundingClientRect();
                       const pt = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
                       redactStart.current = pt;
@@ -794,11 +883,12 @@ ${resume.skills}
                     onPointerMove={(e) => {
                       if (!redactStart.current) return;
                       const r = e.currentTarget.getBoundingClientRect();
-                      const pt = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+                      const clamp = (v: number) => Math.max(0, Math.min(1, v));
+                      const pt = { x: clamp((e.clientX - r.left) / r.width), y: clamp((e.clientY - r.top) / r.height) };
                       setRedactDraft({ x: Math.min(redactStart.current.x, pt.x), y: Math.min(redactStart.current.y, pt.y), w: Math.abs(pt.x - redactStart.current.x), h: Math.abs(pt.y - redactStart.current.y) });
                     }}
                     onPointerUp={() => {
-                      if (redactDraft && redactDraft.w > 0.01 && redactDraft.h > 0.01) {
+                      if (redactDraft && redactDraft.w > 0.004 && redactDraft.h > 0.004) {
                         setRedactBoxes((prev) => {
                           const next = new Map(prev);
                           next.set(redactPage, [...(next.get(redactPage) ?? []), redactDraft]);
@@ -868,12 +958,16 @@ ${resume.skills}
         {tool.id === 'pdf-to-audio' && (
           <div className="space-y-4">
             <DropZone
-              onFiles={async (f) => {
+              onFiles={(f) => void run('Could not read PDF', async () => {
                 const ex = await extractFullPdfText(await fileToUint8Array(f[0]));
+                const text = ex.pages.map((p) => p.text).join('\n\n').trim();
+                if (!text) { onToast('warning', 'No text found in this PDF', 'It looks scanned. Run Searchable PDF (OCR) first.'); return; }
+                window.speechSynthesis?.cancel();
+                setSpeaking(false);
                 setPdfName(f[0].name);
-                setAudioText(ex.pages.map((p) => p.text).join('\n\n'));
+                setAudioText(text);
                 onToast('success', `Loaded ${ex.pages.length} page(s) for speech playback`);
-              }}
+              })}
               compact={!!audioText}
               accept=".pdf,application/pdf"
               title={pdfName ? `Loaded: ${pdfName}` : 'Drop a PDF to listen aloud'}
@@ -884,18 +978,24 @@ ${resume.skills}
                 <div className="flex flex-wrap items-center gap-3">
                   <button
                     onClick={() => {
+                      if (!window.speechSynthesis) { onToast('error', 'This browser cannot read text aloud'); return; }
                       window.speechSynthesis.cancel();
-                      const u = new SpeechSynthesisUtterance(audioText);
-                      u.rate = rate;
-                      u.onend = () => setSpeaking(false);
-                      window.speechSynthesis.speak(u);
+                      // Browsers stop silently in the middle of long texts, so queue short pieces
+                      const parts = audioText.match(/[^.!?।\n]{1,200}(?:[.!?।\n]+|(?=\s)|$)|\S{1,200}/g) ?? [audioText];
+                      parts.filter((t) => t.trim()).forEach((part, i, all) => {
+                        const u = new SpeechSynthesisUtterance(part);
+                        u.rate = rate;
+                        if (i === all.length - 1) u.onend = () => setSpeaking(false);
+                        u.onerror = (ev) => { if (ev.error !== 'canceled' && ev.error !== 'interrupted') setSpeaking(false); };
+                        window.speechSynthesis.speak(u);
+                      });
                       setSpeaking(true);
                     }}
                     className="btn-primary text-xs"
                   >
                     <Play className="h-3.5 w-3.5" /> Read Aloud
                   </button>
-                  <button onClick={() => { window.speechSynthesis.cancel(); setSpeaking(false); }} className="btn-secondary text-xs">
+                  <button onClick={() => { window.speechSynthesis?.cancel(); setSpeaking(false); }} className="btn-secondary text-xs">
                     <Square className="h-3.5 w-3.5" /> Stop
                   </button>
                   <label className="text-xs text-ink-secondary flex items-center gap-2">
@@ -918,12 +1018,12 @@ ${resume.skills}
                 {recording ? <><MicOff className="h-4 w-4" /> Stop Dictation</> : <><Mic className="h-4 w-4" /> Start Live Dictation</>}
               </button>
               <button
-                onClick={async () => {
+                onClick={() => void run('Could not create PDF', async () => {
                   if (!transcript.trim()) { onToast('warning', 'Dictate or enter text first'); return; }
                   const out = await plainTextToPdf(transcript, 'Audio Transcript');
                   downloadBytes(out, 'audio_transcript.pdf', 'application/pdf');
                   onToast('success', 'Saved transcript PDF!');
-                }}
+                })}
                 className="btn-secondary text-xs"
               >
                 <Download className="h-3.5 w-3.5" /> Export Transcript to PDF
@@ -938,25 +1038,21 @@ ${resume.skills}
         {tool.id === 'image-compressor' && (
           <div className="space-y-4">
             <DropZone
-              onFiles={async (files) => {
-                const loaded = await Promise.all(
-                  files.filter((f) => f.type.startsWith('image/')).map(
-                    (f) =>
-                      new Promise<{ id: string; name: string; dataUrl: string; origSize: number; width: number; height: number }>((res) => {
-                        const r = new FileReader();
-                        r.onload = () => {
-                          const img = new Image();
-                          img.onload = () => res({ id: uid('ic'), name: f.name, dataUrl: r.result as string, origSize: f.size, width: img.naturalWidth, height: img.naturalHeight });
-                          img.src = r.result as string;
-                        };
-                        r.readAsDataURL(f);
-                      }),
-                  ),
+              onFiles={(files) => void run('Could not add images', async () => {
+                const results = await Promise.allSettled(
+                  files.map(async (f) => {
+                    const dataUrl = await fileToDataUrl(f);
+                    const img = await loadImage(dataUrl, f.name);
+                    return { id: uid('ic'), name: f.name, dataUrl, origSize: f.size, width: img.naturalWidth, height: img.naturalHeight };
+                  }),
                 );
+                const loaded = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
+                const broken = files.filter((_, i) => results[i].status === 'rejected').map((f) => f.name);
                 setImgQueue((prev) => [...prev, ...loaded]);
                 setImgResults([]);
                 if (loaded.length) onToast('success', `Added ${loaded.length} image(s)`);
-              }}
+                if (broken.length) onToast('error', `Could not read ${broken.length} file(s)`, broken.join(', '));
+              })}
               multiple
               compact={imgQueue.length > 0}
               accept="image/*"
@@ -993,23 +1089,25 @@ ${resume.skills}
 
                 <div className="flex flex-wrap gap-2">
                   <button
-                    onClick={async () => {
-                      setBusy(true);
-                      try {
+                    onClick={() => void run('Compression failed', async () => {
                         const ext = imgFormat === 'image/webp' ? 'webp' : imgFormat === 'image/jpeg' ? 'jpg' : 'png';
                         const out = [];
+                        const names = new Set<string>();
                         for (const item of imgQueue) {
-                          const img = await new Promise<HTMLImageElement>((res) => { const i = new Image(); i.onload = () => res(i); i.src = item.dataUrl; });
-                          const scale = imgMaxWidth > 0 ? Math.min(1, imgMaxWidth / Math.max(1, img.naturalWidth)) : 1;
+                          const img = await loadImage(item.dataUrl, item.name);
+                          // SVG files may have no size of their own
+                          const natW = img.naturalWidth || 800;
+                          const natH = img.naturalHeight || 600;
+                          const scale = imgMaxWidth > 0 ? Math.min(1, imgMaxWidth / natW) : 1;
                           const c = document.createElement('canvas');
-                          c.width = Math.max(1, Math.round(img.naturalWidth * scale));
-                          c.height = Math.max(1, Math.round(img.naturalHeight * scale));
+                          c.width = Math.max(1, Math.round(natW * scale));
+                          c.height = Math.max(1, Math.round(natH * scale));
                           const ctx = c.getContext('2d')!;
                           if (imgFormat === 'image/jpeg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); }
                           ctx.drawImage(img, 0, 0, c.width, c.height);
-                          const blob = await new Promise<Blob>((res) => c.toBlob((b) => res(b!), imgFormat, imgFormat === 'image/png' ? undefined : imgQuality));
+                          const blob = await new Promise<Blob>((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error(`Could not convert ${item.name}.`))), imgFormat, imgFormat === 'image/png' ? undefined : imgQuality));
                           out.push({
-                            name: `${stripExtension(item.name)}.${ext}`,
+                            name: uniqueName(names, `${stripExtension(item.name)}.${ext}`),
                             origSize: item.origSize,
                             newSize: blob.size,
                             dataUrl: c.toDataURL(imgFormat, imgFormat === 'image/png' ? undefined : imgQuality),
@@ -1021,8 +1119,7 @@ ${resume.skills}
                         setImgResults(out);
                         const savedPct = Math.round(((out.reduce((s, r) => s + r.origSize, 0) - out.reduce((s, r) => s + r.newSize, 0)) / Math.max(1, out.reduce((s, r) => s + r.origSize, 0))) * 100);
                         onToast('success', `Compressed ${out.length} image(s)`, savedPct > 0 ? `Saved ${savedPct}% overall` : 'Optimized output ready');
-                      } finally { setBusy(false); }
-                    }}
+                    })}
                     disabled={busy}
                     className="btn-primary text-xs"
                   >
@@ -1040,22 +1137,22 @@ ${resume.skills}
                       </span>
                       <div className="flex gap-2">
                         <button
-                          onClick={async () => {
+                          onClick={() => void run('Could not create ZIP', async () => {
                             const zip = await bundleFilesToZip(imgResults.map((r) => ({ name: r.name, bytes: r.bytes })));
                             downloadBlob(zip, 'compressed_images.zip');
-                          }}
+                          })}
                           className="btn-secondary py-1.5 text-xs"
                         >
                           Download ZIP
                         </button>
                         <button
-                          onClick={async () => {
+                          onClick={() => void run('Could not create PDF', async () => {
                             const pdfBytes = await imagesToPdf(
                               imgResults.map((r) => ({ id: uid('im'), name: r.name, dataUrl: r.dataUrl, width: r.width, height: r.height, rotation: 0, size: r.newSize })),
                               { pageSize: 'a4', orientation: 'auto', marginPt: 18, fitMode: 'contain', quality: 0.88 },
                             );
                             onOpenPdfInEditor(pdfBytes, 'compressed_images.pdf');
-                          }}
+                          })}
                           className="btn-primary py-1.5 text-xs"
                         >
                           Turn into PDF

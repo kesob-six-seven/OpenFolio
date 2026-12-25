@@ -67,8 +67,10 @@ import {
   parseOdtToHtml,
   parsePptxToSlides,
   parseSpreadsheet,
+  rowsToHtmlTable,
 } from '../../lib/officeEngine';
-import { downloadBlob, downloadBytes, downloadText, fileToUint8Array, formatBytes, stripExtension } from '../../lib/format';
+import { displayRows } from '../../lib/formula';
+import { downloadBlob, downloadBytes, downloadText, escapeHtml, fileToUint8Array, formatBytes, stripExtension } from '../../lib/format';
 import { DropZone } from '../ui/DropZone';
 import { ToolIcon } from './ToolIcon';
 
@@ -84,6 +86,13 @@ interface GenericBatchPdfToolProps {
 
 const MULTI_FILE_TOOLS = new Set(['alternate-mix', 'pdf-to-zip', 'bates-numbering']);
 
+const ScannedPagesNotice: React.FC<{ pages: number[] }> = ({ pages }) => (
+  <p className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
+    <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />
+    Page{pages.length > 1 ? 's' : ''} {pages.join(', ')} contain{pages.length > 1 ? '' : 's'} no selectable text (blank or scanned) and could not be checked. Review them yourself and use Redact PDF where needed.
+  </p>
+);
+
 export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
   tool,
   initialPdf,
@@ -97,7 +106,7 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
   const [busy, setBusy] = useState(false);
 
   // Generic option states
-  const [rangeStr, setRangeStr] = useState('1-2');
+  const [rangeStr, setRangeStr] = useState('');
   const [splitPhrase, setSplitPhrase] = useState('Chapter');
   const [splitHalfMode, setSplitHalfMode] = useState<'pages' | 'slice-vertical' | 'slice-horizontal'>('slice-vertical');
   const [maxSizeMb, setMaxSizeMb] = useState(2);
@@ -149,6 +158,7 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
   const [extractedImages, setExtractedImages] = useState<{ filename: string; blob: Blob; dataUrl: string }[]>([]);
   const [hashes, setHashes] = useState<FileHashes | null>(null);
   const [piiFindings, setPiiFindings] = useState<PiiFinding[] | null>(null);
+  const [pagesWithoutText, setPagesWithoutText] = useState<number[]>([]);
   const [selectedPii, setSelectedPii] = useState<Set<string>>(new Set());
   const [redactionCheck, setRedactionCheck] = useState<{ pageCount: number; suspiciousPages: { page: number; darkRects: number; textCount: number }[]; note: string } | null>(null);
   const [privacyReport, setPrivacyReport] = useState<PrivacyScanReport | null>(null);
@@ -163,7 +173,7 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
       const dummyFile = new File([new Uint8Array(initialPdf.bytes)], initialPdf.name, { type: 'application/pdf' });
       setFiles([{ name: initialPdf.name, bytes: initialPdf.bytes, file: dummyFile }]);
       if (tool.id === 'edit-metadata') {
-        void readPdfMetadata(initialPdf.bytes).then(setMeta);
+        readPdfMetadata(initialPdf.bytes).then(setMeta, (e: Error) => onToast('error', 'Failed to read file', e.message));
       }
       if (tool.id === 'fingerprint-hash') {
         void computeFileHashes(initialPdf.bytes).then(setHashes);
@@ -184,6 +194,8 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
     setPiiFindings(null);
     setRedactionCheck(null);
     setPrivacyReport(null);
+    // Page numbers of the previous file do not apply to the new one
+    setRangeStr('');
 
     try {
       const loaded = await Promise.all(
@@ -296,7 +308,7 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
           const out = await rotatePdfAll(primary.bytes, rotateAngle, rangeStr.trim() || undefined);
           setLastPdfBytes({ bytes: out, name: `${baseName}_rotated.pdf` });
           downloadBytes(out, `${baseName}_rotated.pdf`, 'application/pdf');
-          setStatusMsg(`Rotated by ${rotateAngle}° (${formatBytes(out.byteLength)}).`);
+          setStatusMsg(`Rotated ${rangeStr.trim() ? `pages ${rangeStr.trim()}` : 'all pages'} by ${rotateAngle}° (${formatBytes(out.byteLength)}).`);
           onToast('success', 'Rotated PDF');
           break;
         }
@@ -399,7 +411,7 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
         case 'excel-to-pdf': {
           const sheets = parseSpreadsheet(primary.bytes, baseName);
           const html = sheets
-            .map((s) => `<h2>${s.name}</h2><table style="font-size:10px;">${s.rows.map((r, ri) => `<tr>${r.map((c) => (ri === 0 ? `<th>${c.replace(/</g, '&lt;')}</th>` : `<td>${c.replace(/</g, '&lt;')}</td>`)).join('')}</tr>`).join('')}</table>`)
+            .map((s) => `<h2>${escapeHtml(s.name)}</h2>${rowsToHtmlTable(displayRows(s, sheets), 10)}`)
             .join('<hr/>');
           const out = await exportHtmlToPdf(html, baseName);
           setLastPdfBytes({ bytes: out, name: `${baseName}.pdf` });
@@ -411,7 +423,7 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
         case 'pptx-to-pdf': {
           const slides = await parsePptxToSlides(primary.bytes);
           const html = slides
-            .map((s, i) => `<section style="border:1px solid #e4e4e7;border-radius:8px;padding:24px;margin-bottom:18px;"><h2>${i + 1}. ${s.title.replace(/</g, '&lt;')}</h2><div style="white-space:pre-wrap;">${s.body.replace(/</g, '&lt;')}</div>${s.images.map((src) => `<img src="${src}" style="max-height:200px;margin-top:8px;"/>`).join('')}</section>`)
+            .map((s, i) => `<section style="border:1px solid #e4e4e7;border-radius:8px;padding:24px;margin-bottom:18px;"><h2>${i + 1}. ${escapeHtml(s.title)}</h2><div style="white-space:pre-wrap;">${escapeHtml(s.body)}</div>${s.images.map((src) => `<img src="${src}" style="max-height:200px;margin-top:8px;"/>`).join('')}</section>`)
             .join('');
           const out = await exportHtmlToPdf(html, baseName);
           setLastPdfBytes({ bytes: out, name: `${baseName}.pdf` });
@@ -451,14 +463,14 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
         case 'csv-pdf': {
           if (csvDir === 'csv-to-pdf') {
             const sheets = parseSpreadsheet(primary.bytes, baseName);
-            const html = `<h2>${baseName}</h2><table style="font-size:10px;">${sheets[0].rows.map((r, ri) => `<tr>${r.map((c) => (ri === 0 ? `<th>${c.replace(/</g, '&lt;')}</th>` : `<td>${c.replace(/</g, '&lt;')}</td>`)).join('')}</tr>`).join('')}</table>`;
+            const html = `<h2>${escapeHtml(baseName)}</h2>${rowsToHtmlTable(sheets[0].rows, 10)}`;
             const out = await exportHtmlToPdf(html, baseName);
             setLastPdfBytes({ bytes: out, name: `${baseName}.pdf` });
             downloadBytes(out, `${baseName}.pdf`, 'application/pdf');
             setStatusMsg('Converted CSV table to PDF.');
           } else {
             const csv = await pdfToCsvString(primary.bytes);
-            downloadText(csv, `${baseName}.csv`, 'text/csv;charset=utf-8');
+            downloadText(`\uFEFF${csv}`, `${baseName}.csv`, 'text/csv;charset=utf-8');
             setExtractedText(csv);
             setStatusMsg('Extracted table rows from PDF to CSV.');
           }
@@ -467,7 +479,7 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
         }
         case 'ebook-to-pdf': {
           const ext = primary.name.split('.').pop()?.toLowerCase();
-          const html = ext === 'epub' ? await epubBytesToHtml(primary.bytes) : ext === 'html' || ext === 'htm' ? DOMPurify.sanitize(await primary.file.text()) : `<pre style="white-space:pre-wrap;font-family:serif;">${(await primary.file.text()).replace(/</g, '&lt;')}</pre>`;
+          const html = ext === 'epub' ? await epubBytesToHtml(primary.bytes) : ext === 'html' || ext === 'htm' ? DOMPurify.sanitize(await primary.file.text()) : `<pre style="white-space:pre-wrap;font-family:serif;">${escapeHtml(await primary.file.text())}</pre>`;
           const out = await exportHtmlToPdf(html, baseName);
           setLastPdfBytes({ bytes: out, name: `${baseName}.pdf` });
           downloadBytes(out, `${baseName}.pdf`, 'application/pdf');
@@ -541,7 +553,7 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
           const out = await removePasswordFromPdf(primary.bytes, userPass);
           setLastPdfBytes({ bytes: out, name: `${baseName}_unlocked.pdf` });
           downloadBytes(out, `${baseName}_unlocked.pdf`, 'application/pdf');
-          setStatusMsg('Decrypted and saved unlocked PDF.');
+          setStatusMsg('Password removed. Text, links and form fields are unchanged.');
           onToast('success', 'Password removed');
           break;
         }
@@ -555,16 +567,18 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
         }
         case 'auto-redact-pii': {
           if (piiFindings === null) {
-            const list = await findPiiInPdf(primary.bytes);
-            setPiiFindings(list);
-            setSelectedPii(new Set(list.map((f) => f.id)));
-            onToast('info', `Found ${list.length} potential PII item(s)`);
+            const scan = await findPiiInPdf(primary.bytes);
+            setPiiFindings(scan.findings);
+            setPagesWithoutText(scan.pagesWithoutText);
+            setSelectedPii(new Set(scan.findings.map((f) => f.id)));
+            onToast('info', `Found ${scan.findings.length} potential PII item(s)`);
           } else {
+            if (selectedPii.size === 0) throw new Error('Select at least one item to redact.');
             const map = new Map<number, { x: number; y: number; w: number; h: number }[]>();
             for (const f of piiFindings) {
-              if (!selectedPii.has(f.id) || !f.rect) continue;
+              if (!selectedPii.has(f.id)) continue;
               const arr = map.get(f.pageNumber) ?? [];
-              arr.push(f.rect);
+              arr.push(...f.rects);
               map.set(f.pageNumber, arr);
             }
             const out = await permanentlyRedactBoxes(primary.bytes, map);
@@ -1086,8 +1100,9 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
         {piiFindings && (
           <div className="panel p-5 space-y-3">
             <h3 className="text-sm font-semibold text-ink">Detected PII ({piiFindings.length}) — Toggle items to permanently black out</h3>
+            {pagesWithoutText.length > 0 && <ScannedPagesNotice pages={pagesWithoutText} />}
             {piiFindings.length === 0 ? (
-              <p className="text-xs text-emerald-600 dark:text-emerald-400">No Aadhaar, PAN, card, SSN, email, or phone patterns detected.</p>
+              <p className="text-xs text-emerald-600 dark:text-emerald-400">No Aadhaar, PAN, card, SSN, email, or phone patterns detected in the text.</p>
             ) : (
               <div className="max-h-64 space-y-1.5 overflow-y-auto">
                 {piiFindings.map((f) => (
@@ -1127,6 +1142,7 @@ export const GenericBatchPdfTool: React.FC<GenericBatchPdfToolProps> = ({
               </span>
               <span className="text-xs text-ink-muted">PII: {privacyReport.piiFindings.length} · JS: {privacyReport.hasJavaScript ? 'Yes' : 'No'} · Embedded: {privacyReport.hasEmbeddedFiles ? 'Yes' : 'No'}</span>
             </div>
+            {privacyReport.pagesWithoutText.length > 0 && <ScannedPagesNotice pages={privacyReport.pagesWithoutText} />}
             <div className="grid grid-cols-2 gap-2 text-xs text-ink-secondary">
               <div>Author metadata: <strong className="text-ink">{privacyReport.metadata.author || 'None'}</strong></div>
               <div>Creator tool: <strong className="text-ink">{privacyReport.metadata.creator || 'None'}</strong></div>

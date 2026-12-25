@@ -55,8 +55,8 @@ export const ShortcutsView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     {
       title: 'PDF Viewer & Annotator',
       items: [
-        { keys: ['Ctrl', 'Z'], label: 'Undo last annotation' },
-        { keys: ['Ctrl', 'Y'], label: 'Redo annotation' },
+        { keys: ['Ctrl', 'Z'], label: 'Undo annotations, page moves, rotations and deletions' },
+        { keys: ['Ctrl', 'Y'], label: 'Redo' },
         { keys: ['Delete'], label: 'Remove selected annotation' },
         { keys: ['Double-Click'], label: 'Edit placed text box or sticky note inline' },
       ],
@@ -66,7 +66,7 @@ export const ShortcutsView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       items: [
         { keys: ['Ctrl', 'B / I / U'], label: 'Bold, Italic, Underline in rich-text editor' },
         { keys: ['Double-Click Tab'], label: 'Rename spreadsheet worksheet tab' },
-        { keys: ['=SUM(B2:E2)'], label: 'Supported formulas: SUM, AVG, MIN, MAX, COUNT, +, -, *, /' },
+        { keys: ['=SUM(B2:E2)'], label: 'Live formulas: SUM, AVERAGE, MIN, MAX, COUNT, ROUND, IF and more' },
       ],
     },
     {

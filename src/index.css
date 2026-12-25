@@ -252,6 +252,26 @@
   color: #2dd4bf;
 }
 
+/* Drawn shapes can be clicked although the SVG layer itself lets clicks through */
+.pointer-events-stroke {
+  pointer-events: stroke;
+}
+
+/* Off-screen copy used for PDF export: nothing may be hidden behind a scrollbar */
+.pdf-export {
+  overflow-wrap: break-word;
+}
+.pdf-export pre {
+  white-space: pre-wrap;
+  overflow: visible;
+}
+.pdf-export .sheet-table td,
+.pdf-export .sheet-table th {
+  padding: 0.35rem 0.5rem;
+  min-width: 0;
+  overflow-wrap: normal;
+}
+
 /* TipTap placeholder */
 .ProseMirror p.is-editor-empty:first-child::before {
   content: attr(data-placeholder);

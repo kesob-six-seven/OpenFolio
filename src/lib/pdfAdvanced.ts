@@ -1,35 +1,36 @@
-import { PDFDocument, StandardFonts, rgb, degrees, PDFName, PDFStream, PDFDict } from 'pdf-lib';
+import {
+  PDFCheckBox,
+  PDFDict,
+  PDFDocument,
+  PDFDropdown,
+  PDFField,
+  PDFName,
+  PDFOptionList,
+  PDFRadioGroup,
+  PDFRef,
+  PDFStream,
+  PDFTextField,
+  StandardFonts,
+  TextAlignment,
+  degrees,
+  rgb,
+  type PDFFont,
+  type PDFPage,
+} from 'pdf-lib';
 import { encryptPDF } from '@pdfsmaller/pdf-encrypt-lite';
 import JSZip from 'jszip';
-import * as XLSX from 'xlsx';
 import * as pdfjsLib from 'pdfjs-dist';
 import { loadPdfDocument, renderPdfPageToCanvas } from './pdfEngine';
 import { parsePageRange } from './pdfTools';
-import { hexToRgbNorm } from './format';
-import { buildEpubFromPages, buildPptxFromImages, encodeCanvasesToMultiPageTiff } from './cryptoAndDiff';
-import { exportHtmlToDocx } from './officeEngine';
+import { hexToRgbNorm, uniqueName } from './format';
+import { TiffWriter, buildEpubFromPages, buildPptxFromImages } from './cryptoAndDiff';
+import { exportHtmlToDocx, tableRowsToXlsx, toCsv } from './officeEngine';
+import { decryptPdf, isPdfEncrypted, openPdf } from './pdfLoad';
+import { getTextLines } from './pdfLines';
+import { findPiiInPdf, type PiiFinding } from './pii';
+import { addTextPages, drawTextLine, drawUpright, getVisualFrame, measureText, wrapText, applyMatrix } from './pdfText';
 
-function safeWinAnsi(text: string): string {
-  const map: Record<string, string> = {
-    '→': '->', '←': '<-', '↔': '<->', '↑': '^', '↓': 'v',
-    '✓': '[x]', '✔': '[x]', '✗': '[ ]', '≥': '>=', '≤': '<=',
-    '≠': '!=', '×': 'x', '÷': '/', '₹': 'Rs.', '\t': '    ',
-  };
-  let out = '';
-  for (const ch of text) {
-    if (map[ch]) {
-      out += map[ch];
-      continue;
-    }
-    const code = ch.codePointAt(0) ?? 32;
-    if (code === 10 || code === 13 || (code >= 32 && code <= 255) || [0x2013, 0x2014, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2026].includes(code)) {
-      out += ch;
-    } else {
-      out += ' ';
-    }
-  }
-  return out;
-}
+export { findPiiInPdf, type PiiFinding } from './pii';
 
 function canvasToJpegBytes(canvas: HTMLCanvasElement, quality = 0.88): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
@@ -50,6 +51,16 @@ function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
   });
 }
 
+function hasAttachments(doc: PDFDocument): boolean {
+  const names = doc.catalog.lookup(PDFName.of('Names'));
+  return names instanceof PDFDict && names.has(PDFName.of('EmbeddedFiles'));
+}
+
+/** Page list for tools where a blank range means "all pages" */
+function pagesOrAll(rangeStr: string | undefined, total: number): number[] {
+  return rangeStr?.trim() ? parsePageRange(rangeStr, total) : Array.from({ length: total }, (_, i) => i + 1);
+}
+
 /* ===================== 1. Space Breakdown Analyzer ("Why Is My PDF So Big?") ===================== */
 
 export interface PdfSpaceReport {
@@ -66,7 +77,7 @@ export interface PdfSpaceReport {
 }
 
 export async function analyzePdfSpace(bytes: Uint8Array): Promise<PdfSpaceReport> {
-  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const doc = await openPdf(bytes);
   let imageCount = 0;
   let estimatedImageBytes = 0;
   let fontCount = 0;
@@ -94,7 +105,7 @@ export async function analyzePdfSpace(bytes: Uint8Array): Promise<PdfSpaceReport
   const metaStr = [
     doc.getTitle(), doc.getAuthor(), doc.getSubject(), doc.getKeywords(), doc.getCreator(), doc.getProducer(),
   ].filter(Boolean).join(' ');
-  const hasEmbeddedFiles = doc.catalog.has(PDFName.of('Names'));
+  const hasEmbeddedFiles = hasAttachments(doc);
 
   const recommendations: string[] = [];
   if (estimatedImageBytes > bytes.byteLength * 0.45) {
@@ -104,7 +115,7 @@ export async function analyzePdfSpace(bytes: Uint8Array): Promise<PdfSpaceReport
     recommendations.push('Embedded fonts add noticeable size. Re-saving structurally or rasterizing scanned documents will trim unused assets.');
   }
   if (hasEmbeddedFiles) {
-    recommendations.push('Contains embedded attachments or name dictionaries. Check Privacy Risk Scanner or Flatten PDF.');
+    recommendations.push('Contains embedded attachments, which are stored inside the PDF and add to its size.');
   }
   if (doc.getPageCount() > 20 && bytes.byteLength > 2 * 1024 * 1024) {
     recommendations.push('Consider Split PDF by Size or Split by Bookmarks to meet portal upload limits.');
@@ -131,7 +142,7 @@ export async function analyzePdfSpace(bytes: Uint8Array): Promise<PdfSpaceReport
 
 export async function alternateMixPdfs(files: Uint8Array[], reverseSecond = false): Promise<Uint8Array> {
   if (files.length < 2) throw new Error('Upload at least 2 PDFs to alternate and mix.');
-  const docs = await Promise.all(files.map((b) => PDFDocument.load(b, { ignoreEncryption: true })));
+  const docs = await Promise.all(files.map((b) => openPdf(b)));
   const maxLen = Math.max(...docs.map((d) => d.getPageCount()));
   const out = await PDFDocument.create();
   for (let i = 0; i < maxLen; i++) {
@@ -150,12 +161,9 @@ export async function alternateMixPdfs(files: Uint8Array[], reverseSecond = fals
 /* ===================== 3. Splitting Suite ===================== */
 
 export async function splitPdfToIndividualZip(bytes: Uint8Array, baseName: string, rangeStr?: string): Promise<Blob> {
-  const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const src = await openPdf(bytes);
   const total = src.getPageCount();
-  const pageNums = rangeStr?.trim()
-    ? parsePageRange(rangeStr, total)
-    : Array.from({ length: total }, (_, i) => i + 1);
-  if (pageNums.length === 0) throw new Error(`No valid pages in range (1-${total}).`);
+  const pageNums = pagesOrAll(rangeStr, total);
 
   const zip = new JSZip();
   for (const pn of pageNums) {
@@ -171,15 +179,14 @@ export async function splitPdfToIndividualZip(bytes: Uint8Array, baseName: strin
 export async function splitPdfByText(bytes: Uint8Array, baseName: string, phrase: string): Promise<{ blob: Blob; partCount: number }> {
   if (!phrase.trim()) throw new Error('Enter a phrase to split on.');
   const pdf = await loadPdfDocument(bytes);
-  const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
-  const needle = phrase.trim().toLowerCase();
+  const src = await openPdf(bytes);
+  const needle = phrase.trim().replace(/\s+/g, ' ').toLowerCase();
   const groups: number[][] = [];
   let current: number[] = [];
 
   for (let p = 1; p <= pdf.numPages; p++) {
     const page = await pdf.getPage(p);
-    const tc = await page.getTextContent();
-    const txt = tc.items.map((it) => ('str' in it ? it.str : '')).join(' ').toLowerCase();
+    const txt = (await getTextLines(page)).map((l) => l.text).join(' ').replace(/\s+/g, ' ').toLowerCase();
     if (txt.includes(needle) && current.length > 0) {
       groups.push(current);
       current = [p - 1];
@@ -203,7 +210,7 @@ export async function splitPdfByText(bytes: Uint8Array, baseName: string, phrase
 export async function splitPdfByBookmarks(bytes: Uint8Array, baseName: string): Promise<{ blob: Blob; chapters: string[] }> {
   const pdf = await loadPdfDocument(bytes);
   const outline = await pdf.getOutline();
-  const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const src = await openPdf(bytes);
   const total = src.getPageCount();
 
   const starts: { title: string; pageIndex: number }[] = [];
@@ -228,17 +235,23 @@ export async function splitPdfByBookmarks(bytes: Uint8Array, baseName: string): 
   }
 
   starts.sort((a, b) => a.pageIndex - b.pageIndex);
+  // Pages before the first bookmark (cover, contents…) must not get lost
+  if (starts[0].pageIndex > 0) starts.unshift({ title: 'Front matter', pageIndex: 0 });
+  // Bookmarks that point at the same page belong to the same part
+  for (let i = starts.length - 1; i > 0; i--) {
+    if (starts[i].pageIndex === starts[i - 1].pageIndex) starts.splice(i, 1);
+  }
   const zip = new JSZip();
   const chapters: string[] = [];
   for (let i = 0; i < starts.length; i++) {
     const from = starts[i].pageIndex;
-    const to = i < starts.length - 1 ? Math.max(from + 1, starts[i + 1].pageIndex) : total;
+    const to = i < starts.length - 1 ? starts[i + 1].pageIndex : total;
     const idxs = Array.from({ length: to - from }, (_, k) => from + k).filter((x) => x < total);
     if (idxs.length === 0) continue;
     const part = await PDFDocument.create();
     const copied = await part.copyPages(src, idxs);
     copied.forEach((p) => part.addPage(p));
-    const safeTitle = starts[i].title.replace(/[^\w\- ]+/g, '').trim().slice(0, 40) || `section_${i + 1}`;
+    const safeTitle = starts[i].title.replace(/[^\p{L}\p{M}\p{N}_\- ]+/gu, '').trim().slice(0, 40) || `section_${i + 1}`;
     chapters.push(`${safeTitle} (p.${from + 1}-${to})`);
     zip.file(`${String(i + 1).padStart(2, '0')}_${safeTitle}.pdf`, await part.save({ useObjectStreams: true }));
   }
@@ -250,7 +263,7 @@ export async function splitPdfInHalf(
   baseName: string,
   mode: 'pages' | 'slice-vertical' | 'slice-horizontal',
 ): Promise<Blob | Uint8Array> {
-  const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const src = await openPdf(bytes);
   const total = src.getPageCount();
 
   if (mode === 'pages') {
@@ -296,7 +309,7 @@ export async function splitPdfInHalf(
 }
 
 export async function splitPdfBySize(bytes: Uint8Array, baseName: string, maxBytes: number): Promise<{ blob: Blob; partCount: number }> {
-  const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const src = await openPdf(bytes);
   const total = src.getPageCount();
   const zip = new JSZip();
   let curPages: number[] = [];
@@ -348,8 +361,9 @@ export async function detectBlankPages(bytes: Uint8Array): Promise<number[]> {
 }
 
 export async function deleteOrExtractPages(bytes: Uint8Array, rangeStr: string, mode: 'delete' | 'extract'): Promise<Uint8Array> {
-  const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const src = await openPdf(bytes);
   const total = src.getPageCount();
+  if (!rangeStr.trim()) throw new Error(`Enter the pages to ${mode}, e.g. 1-3, 5.`);
   const picked = new Set(parsePageRange(rangeStr, total));
   const keepIndices = Array.from({ length: total }, (_, i) => i).filter((idx) =>
     mode === 'extract' ? picked.has(idx + 1) : !picked.has(idx + 1),
@@ -362,14 +376,12 @@ export async function deleteOrExtractPages(bytes: Uint8Array, rangeStr: string, 
 }
 
 export async function rotatePdfAll(bytes: Uint8Array, angleDeg: number, rangeStr?: string): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const doc = await openPdf(bytes);
   const total = doc.getPageCount();
-  const target = rangeStr?.trim()
-    ? new Set(parsePageRange(rangeStr, total).map((n) => n - 1))
-    : new Set(Array.from({ length: total }, (_, i) => i));
+  const target = new Set(pagesOrAll(rangeStr, total).map((n) => n - 1));
   doc.getPages().forEach((page, i) => {
     if (target.has(i)) {
-      page.setRotation(degrees((page.getRotation().angle + angleDeg) % 360));
+      page.setRotation(degrees((((page.getRotation().angle + angleDeg) % 360) + 360) % 360));
     }
   });
   return doc.save({ useObjectStreams: true });
@@ -395,8 +407,70 @@ export async function flipPdfPages(bytes: Uint8Array, horizontal: boolean, verti
   return out.save({ useObjectStreams: true });
 }
 
+interface CropMargins { top: number; right: number; bottom: number; left: number }
+
+/**
+ * Embeds pages as the reader sees them (page rotation and crop box applied), optionally trimmed.
+ * Pages without any content have `emb: null`.
+ */
+async function embedDisplayedPages(out: PDFDocument, src: PDFDocument, crop: CropMargins = { top: 0, right: 0, bottom: 0, left: 0 }) {
+  bakeFormFields(src);
+  const items = src.getPages().map((page) => {
+    const frame = getVisualFrame(page);
+    const width = frame.width - crop.left - crop.right;
+    const height = frame.height - crop.top - crop.bottom;
+    if (width < 10 || height < 10) throw new Error('The crop margins are larger than the page.');
+    const [a, b, c, d, e, f] = frame.fromPdf;
+    return {
+      page, width, height,
+      box: visualRectToPdf(page, crop.left, crop.bottom, width, height),
+      matrix: [a, b, c, d, e - crop.left, f - crop.bottom] as [number, number, number, number, number, number],
+    };
+  });
+  const filled = items.filter((it) => it.page.node.Contents());
+  const embedded = filled.length
+    ? await out.embedPages(
+        filled.map((it) => it.page),
+        filled.map(({ box }) => ({ left: box.x, bottom: box.y, right: box.x + box.width, top: box.y + box.height })),
+        filled.map((it) => it.matrix),
+      )
+    : [];
+  return items.map((it) => ({ width: it.width, height: it.height, emb: embedded[filled.indexOf(it)] ?? null }));
+}
+
+function visualRectToPdf(page: PDFPage, x: number, y: number, width: number, height: number) {
+  const { toPdf } = getVisualFrame(page);
+  const p1 = applyMatrix(toPdf, x, y);
+  const p2 = applyMatrix(toPdf, x + width, y + height);
+  return { x: Math.min(p1.x, p2.x), y: Math.min(p1.y, p2.y), width: Math.abs(p2.x - p1.x), height: Math.abs(p2.y - p1.y) };
+}
+
+/** Form answers live in annotations, which are lost when a page is embedded, so draw them into the page. */
+/** Draws form answers into the pages and removes the fields */
+function flattenForm(doc: PDFDocument): void {
+  doc.getForm().flatten();
+  // pdf-lib leaves references to the removed fields behind, which strict readers report as damage
+  for (const page of doc.getPages()) {
+    const annots = page.node.Annots();
+    if (!annots) continue;
+    for (let i = annots.size() - 1; i >= 0; i--) {
+      if (!doc.context.lookup(annots.get(i))) annots.remove(i);
+    }
+  }
+}
+
+function bakeFormFields(doc: PDFDocument): boolean {
+  if (!doc.catalog.AcroForm()) return true;
+  try {
+    flattenForm(doc);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function createNUpPdf(bytes: Uint8Array, perSheet: 2 | 4 | 6 | 9 | 16, landscape = true): Promise<Uint8Array> {
-  const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const src = await openPdf(bytes);
   const total = src.getPageCount();
   const out = await PDFDocument.create();
   const [cols, rows] = perSheet === 2 ? [2, 1] : perSheet === 4 ? [2, 2] : perSheet === 6 ? [3, 2] : perSheet === 9 ? [3, 3] : [4, 4];
@@ -407,19 +481,19 @@ export async function createNUpPdf(bytes: Uint8Array, perSheet: 2 | 4 | 6 | 9 | 
   const cellW = (sheetW - margin * 2 - gap * (cols - 1)) / cols;
   const cellH = (sheetH - margin * 2 - gap * (rows - 1)) / rows;
 
-  const embeddedPages = await out.embedPages(src.getPages());
+  const embeddedPages = await embedDisplayedPages(out, src);
   for (let i = 0; i < total; i += perSheet) {
     const sheet = out.addPage([sheetW, sheetH]);
     for (let slot = 0; slot < perSheet && i + slot < total; slot++) {
-      const emb = embeddedPages[i + slot];
+      const { emb, width, height } = embeddedPages[i + slot];
       const r = Math.floor(slot / cols);
       const c = slot % cols;
-      const scale = Math.min(cellW / emb.width, cellH / emb.height);
-      const dw = emb.width * scale;
-      const dh = emb.height * scale;
+      const scale = Math.min(cellW / width, cellH / height);
+      const dw = width * scale;
+      const dh = height * scale;
       const x = margin + c * (cellW + gap) + (cellW - dw) / 2;
       const y = sheetH - margin - (r + 1) * cellH - r * gap + (cellH - dh) / 2;
-      sheet.drawPage(emb, { x, y, width: dw, height: dh });
+      if (emb) sheet.drawPage(emb, { x, y, xScale: scale, yScale: scale });
       sheet.drawRectangle({ x, y, width: dw, height: dh, borderColor: rgb(0.85, 0.85, 0.85), borderWidth: 0.5 });
     }
   }
@@ -431,40 +505,42 @@ export async function cropAndResizePdf(
   margins: { top: number; right: number; bottom: number; left: number },
   targetSize: 'keep' | 'a4' | 'letter' | 'legal' | 'a5',
 ): Promise<Uint8Array> {
-  const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
-  const out = await PDFDocument.create();
+  const src = await openPdf(bytes);
+  if (targetSize === 'keep') {
+    for (const page of src.getPages()) {
+      const { width, height } = getVisualFrame(page);
+      const cw = width - margins.left - margins.right;
+      const ch = height - margins.top - margins.bottom;
+      if (cw < 10 || ch < 10) throw new Error('The crop margins are larger than the page.');
+      const box = visualRectToPdf(page, margins.left, margins.bottom, cw, ch);
+      for (const key of ['TrimBox', 'BleedBox', 'ArtBox']) page.node.delete(PDFName.of(key));
+      page.setMediaBox(box.x, box.y, box.width, box.height);
+      page.setCropBox(box.x, box.y, box.width, box.height);
+    }
+    return src.save({ useObjectStreams: true });
+  }
+
   const sizes: Record<string, [number, number]> = {
     a4: [595.28, 841.89],
     letter: [612, 792],
     legal: [612, 1008],
     a5: [419.53, 595.28],
   };
-
-  const embedded = await out.embedPages(src.getPages());
-  src.getPages().forEach((orig, idx) => {
-    const { width, height } = orig.getSize();
-    const cw = Math.max(40, width - margins.left - margins.right);
-    const ch = Math.max(40, height - margins.top - margins.bottom);
-    if (targetSize === 'keep') {
-      orig.setCropBox(margins.left, margins.bottom, cw, ch);
-      orig.setMediaBox(margins.left, margins.bottom, cw, ch);
-      const page = out.addPage([cw, ch]);
-      page.drawPage(embedded[idx], { x: -margins.left, y: -margins.bottom, width, height });
-    } else {
-      const [tw, th] = sizes[targetSize];
-      const scale = Math.min(tw / cw, th / ch);
-      const page = out.addPage([tw, th]);
-      const ox = (tw - cw * scale) / 2 - margins.left * scale;
-      const oy = (th - ch * scale) / 2 - margins.bottom * scale;
-      page.drawPage(embedded[idx], { x: ox, y: oy, width: width * scale, height: height * scale });
-    }
-  });
+  const out = await PDFDocument.create();
+  for (const { emb, width, height } of await embedDisplayedPages(out, src, margins)) {
+    const [short, long] = sizes[targetSize];
+    const [tw, th] = width > height ? [long, short] : [short, long];
+    const scale = Math.min(tw / width, th / height);
+    const page = out.addPage([tw, th]);
+    if (emb) page.drawPage(emb, { x: (tw - width * scale) / 2, y: (th - height * scale) / 2, xScale: scale, yScale: scale });
+  }
   return out.save({ useObjectStreams: true });
 }
 
 export async function bundleFilesToZip(files: { name: string; bytes: Uint8Array }[]): Promise<Blob> {
   const zip = new JSZip();
-  for (const f of files) zip.file(f.name, f.bytes);
+  const used = new Set<string>();
+  for (const f of files) zip.file(uniqueName(used, f.name), f.bytes);
   return zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 9 } });
 }
 
@@ -474,39 +550,37 @@ export async function addWatermarkToPdf(
   bytes: Uint8Array,
   opts: { text: string; opacity: number; angle: number; fontSize: number; color: string; tile?: boolean },
 ): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const doc = await openPdf(bytes);
   const font = await doc.embedFont(StandardFonts.HelveticaBold);
   const col = hexToRgbNorm(opts.color);
-  const label = safeWinAnsi(opts.text || 'CONFIDENTIAL');
+  const label = opts.text.trim() || 'CONFIDENTIAL';
+  const rad = (opts.angle * Math.PI) / 180;
+  const style = { font, color: rgb(col.r, col.g, col.b), opacity: opts.opacity, angle: opts.angle };
 
   for (const page of doc.getPages()) {
-    const { width, height } = page.getSize();
-    const tw = font.widthOfTextAtSize(label, opts.fontSize);
-    if (opts.tile) {
-      for (let y = 60; y < height; y += 170) {
-        for (let x = 20; x < width; x += Math.max(180, tw + 80)) {
-          page.drawText(label, {
-            x,
-            y,
-            size: opts.fontSize,
-            font,
-            color: rgb(col.r, col.g, col.b),
-            opacity: opts.opacity,
-            rotate: degrees(opts.angle),
-          });
+    await drawUpright(page, async ({ width, height }) => {
+      let size = opts.fontSize;
+      let tw = measureText(font, label, size);
+      if (opts.tile) {
+        for (let y = 60; y < height; y += 170) {
+          for (let x = 20; x < width; x += Math.max(180, tw + 80)) await drawTextLine(page, label, { ...style, size, x, y });
         }
+        return;
       }
-    } else {
-      page.drawText(label, {
-        x: Math.max(10, (width - tw * Math.cos((opts.angle * Math.PI) / 180)) / 2),
-        y: height / 2,
-        size: opts.fontSize,
-        font,
-        color: rgb(col.r, col.g, col.b),
-        opacity: opts.opacity,
-        rotate: degrees(opts.angle),
+      // Long text is scaled down so that it is never cut off at the page edge
+      const room = 0.95 * Math.min(width / Math.max(0.001, Math.abs(Math.cos(rad))), height / Math.max(0.001, Math.abs(Math.sin(rad))));
+      if (tw > room) {
+        size *= room / tw;
+        tw = room;
+      }
+      const up = size * 0.35;
+      await drawTextLine(page, label, {
+        ...style,
+        size,
+        x: width / 2 - (tw / 2) * Math.cos(rad) + up * Math.sin(rad),
+        y: height / 2 - (tw / 2) * Math.sin(rad) - up * Math.cos(rad),
       });
-    }
+    });
   }
   return doc.save({ useObjectStreams: true });
 }
@@ -515,21 +589,22 @@ export async function addPageNumbersToPdf(
   bytes: Uint8Array,
   opts: { format: 'n' | 'n-of-t' | 'dash'; position: 'bottom-center' | 'bottom-right' | 'bottom-left' | 'top-right' | 'top-center'; startAt: number; fontSize: number; skipFirst?: boolean },
 ): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const doc = await openPdf(bytes);
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const pages = doc.getPages();
   const total = pages.length;
 
-  pages.forEach((page, i) => {
-    if (opts.skipFirst && i === 0) return;
+  for (const [i, page] of pages.entries()) {
+    if (opts.skipFirst && i === 0) continue;
     const n = opts.startAt + i;
     const text = opts.format === 'n-of-t' ? `Page ${n} of ${opts.startAt + total - 1}` : opts.format === 'dash' ? `- ${n} -` : String(n);
-    const { width, height } = page.getSize();
-    const tw = font.widthOfTextAtSize(text, opts.fontSize);
-    const x = opts.position.includes('left') ? 32 : opts.position.includes('right') ? width - tw - 32 : (width - tw) / 2;
-    const y = opts.position.startsWith('top') ? height - 28 : 22;
-    page.drawText(text, { x, y, size: opts.fontSize, font, color: rgb(0.25, 0.25, 0.28) });
-  });
+    await drawUpright(page, ({ width, height }) => {
+      const tw = font.widthOfTextAtSize(text, opts.fontSize);
+      const x = opts.position.includes('left') ? 32 : opts.position.includes('right') ? width - tw - 32 : (width - tw) / 2;
+      const y = opts.position.startsWith('top') ? height - 28 : 22;
+      return drawTextLine(page, text, { x, y, size: opts.fontSize, font, color: rgb(0.25, 0.25, 0.28) });
+    });
+  }
   return doc.save({ useObjectStreams: true });
 }
 
@@ -538,19 +613,21 @@ export async function batesNumberPdfs(
   opts: { prefix: string; suffix: string; startNum: number; digits: number; position: 'bottom-right' | 'bottom-left' | 'top-right' },
 ): Promise<Blob> {
   const zip = new JSZip();
+  const used = new Set<string>();
   let counter = opts.startNum;
   for (const file of files) {
-    const doc = await PDFDocument.load(file.bytes, { ignoreEncryption: true });
+    const doc = await openPdf(file.bytes);
     const font = await doc.embedFont(StandardFonts.CourierBold);
     for (const page of doc.getPages()) {
-      const label = safeWinAnsi(`${opts.prefix}${String(counter++).padStart(opts.digits, '0')}${opts.suffix}`);
-      const { width, height } = page.getSize();
-      const tw = font.widthOfTextAtSize(label, 10);
-      const x = opts.position === 'bottom-left' ? 28 : width - tw - 28;
-      const y = opts.position === 'top-right' ? height - 24 : 20;
-      page.drawText(label, { x, y, size: 10, font, color: rgb(0.1, 0.1, 0.12) });
+      const label = `${opts.prefix}${String(counter++).padStart(opts.digits, '0')}${opts.suffix}`;
+      await drawUpright(page, ({ width, height }) => {
+        const tw = measureText(font, label, 10);
+        const x = opts.position === 'bottom-left' ? 28 : width - tw - 28;
+        const y = opts.position === 'top-right' ? height - 24 : 20;
+        return drawTextLine(page, label, { x, y, size: 10, font, color: rgb(0.1, 0.1, 0.12) });
+      });
     }
-    zip.file(file.name.replace(/\.pdf$/i, '') + '_bates.pdf', await doc.save({ useObjectStreams: true }));
+    zip.file(uniqueName(used, `${file.name.replace(/\.pdf$/i, '')}_bates.pdf`), await doc.save({ useObjectStreams: true }));
   }
   return zip.generateAsync({ type: 'blob' });
 }
@@ -560,41 +637,40 @@ export async function addHeadersFootersToPdf(
   filename: string,
   opts: { hLeft: string; hCenter: string; hRight: string; fLeft: string; fCenter: string; fRight: string; fontSize: number },
 ): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const doc = await openPdf(bytes);
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const pages = doc.getPages();
   const dateStr = new Date().toLocaleDateString();
 
   const fill = (tpl: string, p: number) =>
-    safeWinAnsi(tpl.replace(/\{page\}/gi, String(p)).replace(/\{total\}/gi, String(pages.length)).replace(/\{date\}/gi, dateStr).replace(/\{filename\}/gi, filename));
+    tpl.replace(/\{page\}/gi, String(p)).replace(/\{total\}/gi, String(pages.length)).replace(/\{date\}/gi, dateStr).replace(/\{filename\}/gi, () => filename);
 
-  pages.forEach((page, i) => {
-    const { width, height } = page.getSize();
-    const s = opts.fontSize;
-    const draw = (txt: string, align: 'l' | 'c' | 'r', y: number) => {
-      if (!txt) return;
-      const t = fill(txt, i + 1);
-      const tw = font.widthOfTextAtSize(t, s);
-      const x = align === 'l' ? 30 : align === 'r' ? width - tw - 30 : (width - tw) / 2;
-      page.drawText(t, { x, y, size: s, font, color: rgb(0.32, 0.32, 0.36) });
-    };
-    draw(opts.hLeft, 'l', height - 26);
-    draw(opts.hCenter, 'c', height - 26);
-    draw(opts.hRight, 'r', height - 26);
-    draw(opts.fLeft, 'l', 18);
-    draw(opts.fCenter, 'c', 18);
-    draw(opts.fRight, 'r', 18);
-  });
+  for (const [i, page] of pages.entries()) {
+    await drawUpright(page, async ({ width, height }) => {
+      const s = opts.fontSize;
+      const draw = async (txt: string, align: 'l' | 'c' | 'r', y: number) => {
+        if (!txt) return;
+        const t = fill(txt, i + 1);
+        const tw = measureText(font, t, s);
+        const x = align === 'l' ? 30 : align === 'r' ? width - tw - 30 : (width - tw) / 2;
+        await drawTextLine(page, t, { x, y, size: s, font, color: rgb(0.32, 0.32, 0.36) });
+      };
+      await draw(opts.hLeft, 'l', height - 26);
+      await draw(opts.hCenter, 'c', height - 26);
+      await draw(opts.hRight, 'r', height - 26);
+      await draw(opts.fLeft, 'l', 18);
+      await draw(opts.fCenter, 'c', 18);
+      await draw(opts.fRight, 'r', 18);
+    });
+  }
   return doc.save({ useObjectStreams: true });
 }
 
 export async function flattenPdfDoc(bytes: Uint8Array, rasterize = false): Promise<Uint8Array> {
   if (!rasterize) {
-    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-    try {
-      doc.getForm().flatten();
-    } catch {
-      // No form fields present
+    const doc = await openPdf(bytes);
+    if (!bakeFormFields(doc)) {
+      throw new Error('The form in this PDF could not be flattened. Turn on "Full raster flatten" and try again.');
     }
     return doc.save({ useObjectStreams: true });
   }
@@ -649,53 +725,157 @@ export async function transformPdfColours(
 
 export interface PdfFormFieldInfo {
   name: string;
-  type: 'text' | 'checkbox' | 'dropdown' | 'other';
+  type: 'text' | 'multiline' | 'checkbox' | 'dropdown';
   value: string | boolean;
   options?: string[];
 }
 
+function describeField(field: PDFField): PdfFormFieldInfo | null {
+  const name = field.getName();
+  if (field instanceof PDFTextField) {
+    return { name, type: field.isMultiline() ? 'multiline' : 'text', value: field.getText() ?? '' };
+  }
+  if (field instanceof PDFCheckBox) return { name, type: 'checkbox', value: field.isChecked() };
+  if (field instanceof PDFDropdown || field instanceof PDFOptionList) {
+    return { name, type: 'dropdown', value: field.getSelected()[0] ?? '', options: field.getOptions() };
+  }
+  if (field instanceof PDFRadioGroup) {
+    return { name, type: 'dropdown', value: field.getSelected() ?? '', options: field.getOptions() };
+  }
+  // Push buttons and signature fields cannot be filled in
+  return null;
+}
+
 export async function readPdfFormFields(bytes: Uint8Array): Promise<PdfFormFieldInfo[]> {
-  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-  const form = doc.getForm();
-  return form.getFields().map((field) => {
-    const name = field.getName();
-    const ctor = field.constructor.name;
-    if (ctor.includes('TextField')) {
-      return { name, type: 'text', value: (field as ReturnType<typeof form.getTextField>).getText() || '' };
+  const doc = await openPdf(bytes);
+  if (!doc.catalog.AcroForm()) return [];
+  return doc.getForm().getFields().flatMap((field) => {
+    try {
+      return describeField(field) ?? [];
+    } catch {
+      return [];
     }
-    if (ctor.includes('CheckBox')) {
-      return { name, type: 'checkbox', value: (field as ReturnType<typeof form.getCheckBox>).isChecked() };
-    }
-    if (ctor.includes('Dropdown')) {
-      const dd = field as ReturnType<typeof form.getDropdown>;
-      return { name, type: 'dropdown', value: dd.getSelected()[0] || '', options: dd.getOptions() };
-    }
-    return { name, type: 'other', value: '' };
   });
 }
 
-export async function fillPdfFormFields(bytes: Uint8Array, values: Record<string, string | boolean>, flatten = true): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+function fitsFont(font: PDFFont, text: string): boolean {
+  try {
+    font.encodeText(text.replace(/[\r\n]/g, ''));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Prepares drawing an answer the built-in PDF fonts cannot show (e.g. Hindi) at the field's position.
+ * Call the result after flattening: the flattened field box would cover the text otherwise.
+ */
+function prepareFieldText(doc: PDFDocument, field: PDFField, text: string, font: PDFFont): () => Promise<void> {
+  const multiline = field instanceof PDFTextField && field.isMultiline();
+  const align = field instanceof PDFTextField ? field.getAlignment() : TextAlignment.Left;
+  const spots = field.acroField.getWidgets().flatMap((widget) => {
+    const page =
+      doc.getPages().find((p) => p.ref === widget.P()) ??
+      doc.getPages().find((p) => p.node.Annots()?.asArray().some((ref) => doc.context.lookup(ref) === widget.dict));
+    return page ? [{ page, rect: widget.getRectangle() }] : [];
+  });
+  return async () => {
+    for (const { page, rect } of spots) await drawTextInBox(page, rect, text, font, multiline, align);
+  };
+}
+
+async function drawTextInBox(
+  page: PDFPage,
+  { x, y, width, height }: { x: number; y: number; width: number; height: number },
+  text: string,
+  font: PDFFont,
+  multiline: boolean,
+  align: TextAlignment,
+): Promise<void> {
+  let size = multiline ? 11 : Math.min(12, height * 0.7);
+  let lines = multiline ? wrapText(text, font, size, width - 6) : [text.replace(/\s*\n\s*/g, ' ')];
+  if (multiline) {
+    while (size > 5 && lines.length * size * 1.3 > height - 4) {
+      size -= 0.5;
+      lines = wrapText(text, font, size, width - 6);
+    }
+  } else {
+    size = Math.min(size, (size * (width - 6)) / Math.max(1, measureText(font, lines[0], size)));
+  }
+  for (const [i, line] of lines.entries()) {
+    const free = width - 6 - measureText(font, line, size);
+    const dx = align === TextAlignment.Right ? free : align === TextAlignment.Center ? free / 2 : 0;
+    await drawTextLine(page, line, {
+      x: x + 3 + dx,
+      y: multiline ? y + height - 3 - size - i * size * 1.3 : y + (height - size * 0.7) / 2,
+      size,
+      font,
+    });
+  }
+}
+
+/** Fills the form. `failed` lists fields that could not be changed. */
+export async function fillPdfFormFields(
+  bytes: Uint8Array,
+  values: Record<string, string | boolean>,
+  flatten = true,
+): Promise<{ bytes: Uint8Array; failed: string[] }> {
+  const doc = await openPdf(bytes);
   const form = doc.getForm();
+  // An XFA copy of the form would be shown instead of our answers in some readers
+  form.deleteXFA();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const failed: string[] = [];
+  const unicode: { field: PDFField; text: string }[] = [];
+
   for (const field of form.getFields()) {
     const name = field.getName();
     if (!(name in values)) continue;
     const val = values[name];
     try {
-      if (field.constructor.name.includes('TextField')) {
-        (field as ReturnType<typeof form.getTextField>).setText(String(val));
-      } else if (field.constructor.name.includes('CheckBox')) {
-        const cb = field as ReturnType<typeof form.getCheckBox>;
-        if (val) cb.check(); else cb.uncheck();
-      } else if (field.constructor.name.includes('Dropdown')) {
-        (field as ReturnType<typeof form.getDropdown>).select(String(val));
+      // Leave untouched answers exactly as they were
+      if (describeField(field)?.value === val) continue;
+      if (field instanceof PDFCheckBox) {
+        if (val) field.check();
+        else field.uncheck();
+        continue;
+      }
+      const text = String(val);
+      if (field instanceof PDFTextField) {
+        if (fitsFont(font, text)) {
+          field.setText(text);
+        } else if (flatten) {
+          field.setText('');
+          unicode.push({ field, text });
+        } else {
+          failed.push(`${name} (this script needs "Flatten" turned on)`);
+        }
+      } else if (field instanceof PDFDropdown || field instanceof PDFOptionList || field instanceof PDFRadioGroup) {
+        if (!text) field.clear();
+        else {
+          field.select(text);
+          if (flatten && !(field instanceof PDFRadioGroup) && !fitsFont(font, text)) {
+            field.clear();
+            unicode.push({ field, text });
+          }
+        }
       }
     } catch {
-      // skip readonly field
+      failed.push(name);
     }
   }
-  if (flatten) form.flatten();
-  return doc.save({ useObjectStreams: true });
+
+  if (flatten) {
+    const pending = unicode.map(({ field, text }) => prepareFieldText(doc, field, text, font));
+    try {
+      flattenForm(doc);
+    } catch {
+      throw new Error('This form could not be flattened. Turn off "Flatten" and save again.');
+    }
+    for (const draw of pending) await draw();
+  }
+  return { bytes: await doc.save({ useObjectStreams: true }), failed };
 }
 
 export interface PdfMetadataInfo {
@@ -708,7 +888,7 @@ export interface PdfMetadataInfo {
 }
 
 export async function readPdfMetadata(bytes: Uint8Array): Promise<PdfMetadataInfo> {
-  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const doc = await openPdf(bytes);
   return {
     title: doc.getTitle() || '',
     author: doc.getAuthor() || '',
@@ -720,13 +900,17 @@ export async function readPdfMetadata(bytes: Uint8Array): Promise<PdfMetadataInf
 }
 
 export async function writePdfMetadata(bytes: Uint8Array, meta: PdfMetadataInfo): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const doc = await openPdf(bytes);
   doc.setTitle(meta.title);
   doc.setAuthor(meta.author);
   doc.setSubject(meta.subject);
   doc.setKeywords(meta.keywords.split(',').map((s) => s.trim()).filter(Boolean));
   doc.setCreator(meta.creator);
   doc.setProducer(meta.producer);
+  // The XML copy of the metadata would keep showing the old values
+  const xmp = doc.catalog.get(PDFName.of('Metadata'));
+  doc.catalog.delete(PDFName.of('Metadata'));
+  if (xmp instanceof PDFRef) doc.context.delete(xmp);
   return doc.save({ useObjectStreams: true });
 }
 
@@ -737,20 +921,7 @@ export async function extractFullPdfText(bytes: Uint8Array): Promise<{ pages: { 
   const pages: { pageNumber: number; text: string }[] = [];
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
-    const tc = await page.getTextContent();
-    // Group items roughly by Y line
-    const lines = new Map<number, { x: number; s: string }[]>();
-    for (const item of tc.items) {
-      if (!('str' in item) || !item.str.trim()) continue;
-      const y = Math.round(item.transform[5] / 4) * 4;
-      const arr = lines.get(y) ?? [];
-      arr.push({ x: item.transform[4], s: item.str });
-      lines.set(y, arr);
-    }
-    const text = Array.from(lines.entries())
-      .sort((a, b) => b[0] - a[0])
-      .map(([, items]) => items.sort((a, b) => a.x - b.x).map((it) => it.s).join(' '))
-      .join('\n');
+    const text = (await getTextLines(page)).map((l) => l.text.trimEnd()).join('\n');
     pages.push({ pageNumber: i, text });
   }
   await pdf.destroy();
@@ -765,18 +936,7 @@ export async function extractPdfTableRows(bytes: Uint8Array): Promise<string[][]
   const allSheets: string[][][] = [];
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
-    const tc = await page.getTextContent();
-    const lines = new Map<number, { x: number; s: string }[]>();
-    for (const item of tc.items) {
-      if (!('str' in item) || !item.str.trim()) continue;
-      const y = Math.round(item.transform[5] / 5) * 5;
-      const arr = lines.get(y) ?? [];
-      arr.push({ x: item.transform[4], s: item.str.trim() });
-      lines.set(y, arr);
-    }
-    const rows = Array.from(lines.entries())
-      .sort((a, b) => b[0] - a[0])
-      .map(([, items]) => items.sort((a, b) => a.x - b.x).map((it) => it.s));
+    const rows = (await getTextLines(page)).map((l) => l.text.trim().split(/\s{3,}/));
     allSheets.push(rows);
   }
   await pdf.destroy();
@@ -800,20 +960,13 @@ export async function pdfToWordDocx(bytes: Uint8Array, title: string): Promise<U
 }
 
 export async function pdfToExcelXlsx(bytes: Uint8Array): Promise<Uint8Array> {
-  const sheets = await extractPdfTableRows(bytes);
-  const wb = XLSX.utils.book_new();
-  sheets.forEach((rows, idx) => {
-    const ws = XLSX.utils.aoa_to_sheet(rows.length ? rows : [['']]);
-    XLSX.utils.book_append_sheet(wb, ws, `Page ${idx + 1}`);
-  });
-  return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }));
+  return tableRowsToXlsx(await extractPdfTableRows(bytes));
 }
 
 export async function pdfToCsvString(bytes: Uint8Array): Promise<string> {
   const sheets = await extractPdfTableRows(bytes);
   const merged = sheets.flatMap((rows, idx) => (idx === 0 ? rows : [[`--- Page ${idx + 1} ---`], ...rows]));
-  const ws = XLSX.utils.aoa_to_sheet(merged);
-  return XLSX.utils.sheet_to_csv(ws);
+  return toCsv(merged);
 }
 
 export async function pdfToPptxBytes(bytes: Uint8Array): Promise<Uint8Array> {
@@ -848,13 +1001,13 @@ export async function pdfToHtmlDocument(bytes: Uint8Array, title: string, mode: 
 
 export async function pdfToTiffBytes(bytes: Uint8Array, scale = 1.5): Promise<Uint8Array> {
   const pdf = await loadPdfDocument(bytes);
-  const canvases: HTMLCanvasElement[] = [];
-  for (let i = 1; i <= Math.min(pdf.numPages, 20); i++) {
+  const tiff = new TiffWriter(Math.round(scale * 72));
+  for (let i = 1; i <= pdf.numPages; i++) {
     const { canvas } = await renderPdfPageToCanvas(pdf, i, { scale, background: '#ffffff' });
-    canvases.push(canvas);
+    tiff.addPage(canvas);
   }
   await pdf.destroy();
-  return encodeCanvasesToMultiPageTiff(canvases, Math.round(scale * 72));
+  return tiff.finish();
 }
 
 export async function pdfToEpubBytes(bytes: Uint8Array, title: string): Promise<Uint8Array> {
@@ -933,56 +1086,86 @@ export async function extractEmbeddedImagesFromPdf(bytes: Uint8Array): Promise<{
 export async function plainTextToPdf(text: string, title = 'Document', fontSize = 11): Promise<Uint8Array> {
   const doc = await PDFDocument.create();
   doc.setTitle(title);
-  const font = await doc.embedFont(StandardFonts.Helvetica);
-  const pageW = 595.28;
-  const pageH = 841.89;
-  const margin = 52;
-  const maxW = pageW - margin * 2;
-  const lineH = fontSize * 1.48;
-
-  const lines: string[] = [];
-  for (const para of safeWinAnsi(text).split(/\r?\n/)) {
-    if (!para.trim()) {
-      lines.push('');
-      continue;
-    }
-    let cur = '';
-    for (const word of para.split(/\s+/)) {
-      const test = cur ? `${cur} ${word}` : word;
-      if (font.widthOfTextAtSize(test, fontSize) > maxW && cur) {
-        lines.push(cur);
-        cur = word;
-      } else {
-        cur = test;
-      }
-    }
-    if (cur) lines.push(cur);
-  }
-
-  let page = doc.addPage([pageW, pageH]);
-  let y = pageH - margin;
-  for (const line of lines) {
-    if (y < margin) {
-      page = doc.addPage([pageW, pageH]);
-      y = pageH - margin;
-    }
-    if (line) page.drawText(line, { x: margin, y, size: fontSize, font, color: rgb(0.12, 0.12, 0.14) });
-    y -= lineH;
-  }
+  await addTextPages(doc, text, fontSize);
   return doc.save({ useObjectStreams: true });
 }
 
+/** Resolves a path inside an EPUB relative to the file that mentions it. */
+function resolveZipPath(fromFile: string, href: string): string {
+  const parts = fromFile.split('/').slice(0, -1);
+  let clean = href.split('#')[0].split('?')[0];
+  try {
+    clean = decodeURIComponent(clean);
+  } catch {
+    // Not percent-encoded
+  }
+  for (const seg of clean.split('/')) {
+    if (seg === '..') parts.pop();
+    else if (seg && seg !== '.') parts.push(seg);
+  }
+  return parts.join('/');
+}
+
+const IMAGE_MIME: Record<string, string> = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml' };
+
 export async function epubBytesToHtml(bytes: Uint8Array): Promise<string> {
   const zip = await JSZip.loadAsync(bytes);
-  const htmlFiles = Object.keys(zip.files)
-    .filter((p) => /\.(xhtml|html|htm)$/i.test(p) && !p.toLowerCase().includes('nav.'))
-    .sort();
-  if (htmlFiles.length === 0) throw new Error('No chapter HTML/XHTML files found in EPUB.');
   const parser = new DOMParser();
+  const readXml = async (path: string) => parser.parseFromString(await zip.file(path)!.async('string'), 'application/xml');
+  const byTag = (root: Document, tag: string) => Array.from(root.getElementsByTagNameNS('*', tag));
+
+  // Chapters in the order the book defines (the "spine")
+  let chapterPaths: string[] = [];
+  try {
+    const rootfile = zip.file('META-INF/container.xml')
+      ? byTag(await readXml('META-INF/container.xml'), 'rootfile')[0]?.getAttribute('full-path')
+      : null;
+    const opfPath = rootfile && zip.file(rootfile) ? rootfile : Object.keys(zip.files).find((p) => /\.opf$/i.test(p));
+    if (opfPath) {
+      const opf = await readXml(opfPath);
+      const items = new Map(byTag(opf, 'item').map((it) => [it.getAttribute('id'), it]));
+      chapterPaths = byTag(opf, 'itemref')
+        .map((ref) => items.get(ref.getAttribute('idref')))
+        .filter((it) => it && !(it.getAttribute('properties') ?? '').split(/\s+/).includes('nav'))
+        .map((it) => resolveZipPath(opfPath, it!.getAttribute('href') ?? ''))
+        .filter((p) => zip.file(p));
+    }
+  } catch {
+    // Damaged package file: fall back to file names below
+  }
+  if (chapterPaths.length === 0) {
+    chapterPaths = Object.keys(zip.files)
+      .filter((p) => /\.(xhtml|html|htm)$/i.test(p) && !/(^|\/)(nav|toc)\.[^/]+$/i.test(p))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  }
+  if (chapterPaths.length === 0) throw new Error('No chapter HTML/XHTML files found in EPUB.');
+
   const sections: string[] = [];
-  for (const path of htmlFiles) {
-    const raw = await zip.file(path)!.async('string');
+  for (const path of chapterPaths) {
+    // Read as HTML: many books are not well-formed XML. Self-closing <title/> and <script/> would swallow the body.
+    const raw = (await zip.file(path)!.async('string')).replace(/<(title|script|style|a|div|p|span)(\s[^<>]*)?\/>/gi, '<$1$2></$1>');
     const doc = parser.parseFromString(raw, 'text/html');
+    for (const img of Array.from(doc.querySelectorAll('img, image'))) {
+      const attr = ['src', 'xlink:href', 'href'].find((a) => img.hasAttribute(a));
+      const href = attr ? img.getAttribute(attr)! : '';
+      if (!attr || href.startsWith('data:')) continue;
+      const target = resolveZipPath(path, href);
+      const file = zip.file(target);
+      const mime = IMAGE_MIME[target.split('.').pop()?.toLowerCase() ?? ''];
+      if (!file || !mime) {
+        img.remove();
+        continue;
+      }
+      const src = `data:${mime};base64,${await file.async('base64')}`;
+      if (img.tagName.toLowerCase() === 'img') {
+        img.setAttribute('src', src);
+      } else {
+        // Covers are often <svg><image/></svg>
+        const plain = doc.createElement('img');
+        plain.src = src;
+        (img.closest('svg') ?? img).replaceWith(plain);
+      }
+    }
     sections.push(`<section style="margin-bottom:28px;">${doc.body?.innerHTML || ''}</section>`);
   }
   return sections.join('\n');
@@ -992,11 +1175,23 @@ export async function epubBytesToHtml(bytes: Uint8Array): Promise<string> {
 
 export async function encryptPdfWithPassword(bytes: Uint8Array, userPassword: string, ownerPassword?: string): Promise<Uint8Array> {
   if (!userPassword) throw new Error('Enter a password to protect this PDF.');
-  return encryptPDF(bytes, userPassword, ownerPassword || userPassword);
+  // Files that are only restricted are opened first; encrypting twice would destroy the content
+  const doc = await openPdf(bytes);
+  const plain = (await isPdfEncrypted(bytes)) ? await doc.save({ useObjectStreams: false }) : bytes;
+  return encryptPDF(plain, userPassword, ownerPassword || userPassword);
 }
 
 export async function removePasswordFromPdf(bytes: Uint8Array, password: string): Promise<Uint8Array> {
-  // Decrypt safely via pdf.js with supplied password and rebuild clean unencrypted PDF
+  let encrypted = true;
+  try {
+    encrypted = await isPdfEncrypted(bytes);
+    if (encrypted) return await decryptPdf(bytes, password);
+  } catch (e) {
+    if (/password/i.test((e as Error).message)) throw e;
+    // Unusual encryption: fall through to rebuilding the pages from pdf.js
+  }
+  if (!encrypted) throw new Error('This PDF is not password-protected or restricted, so there is nothing to remove.');
+
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const pdf = await pdfjsLib.getDocument({ data: copy, password, isEvalSupported: false }).promise;
@@ -1008,57 +1203,6 @@ export async function removePasswordFromPdf(bytes: Uint8Array, password: string)
   }
   await pdf.destroy();
   return out.save({ useObjectStreams: true });
-}
-
-export interface PiiFinding {
-  id: string;
-  kind: 'Aadhaar' | 'PAN' | 'Email' | 'Phone' | 'Card' | 'SSN';
-  match: string;
-  pageNumber: number;
-  // Normalized rect on displayed page
-  rect?: { x: number; y: number; w: number; h: number };
-}
-
-const PII_REGEXES: { kind: PiiFinding['kind']; regex: RegExp }[] = [
-  { kind: 'Aadhaar', regex: /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g },
-  { kind: 'PAN', regex: /\b[A-Z]{5}\d{4}[A-Z]\b/g },
-  { kind: 'Email', regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g },
-  { kind: 'SSN', regex: /\b\d{3}-\d{2}-\d{4}\b/g },
-  { kind: 'Card', regex: /\b(?:\d{4}[\s-]?){3}\d{4}\b/g },
-  { kind: 'Phone', regex: /(?:\+91[\s-]?)?[6-9]\d{9}\b|\b\+?\d{1,3}[\s-]?\(?\d{3}\)?[\s-]?\d{3}[\s-]?\d{4}\b/g },
-];
-
-export async function findPiiInPdf(bytes: Uint8Array): Promise<PiiFinding[]> {
-  const pdf = await loadPdfDocument(bytes);
-  const findings: PiiFinding[] = [];
-  let seq = 0;
-  for (let p = 1; p <= pdf.numPages; p++) {
-    const page = await pdf.getPage(p);
-    const vp = page.getViewport({ scale: 1 });
-    const tc = await page.getTextContent();
-    for (const item of tc.items) {
-      if (!('str' in item) || !item.str) continue;
-      for (const { kind, regex } of PII_REGEXES) {
-        regex.lastIndex = 0;
-        let m: RegExpExecArray | null;
-        while ((m = regex.exec(item.str)) !== null) {
-          const x = item.transform[4] / vp.width;
-          const h = Math.max(0.015, (item.height || 10) / vp.height);
-          const y = 1 - item.transform[5] / vp.height - h * 0.9;
-          const w = Math.max(0.04, (item.width || 40) / vp.width);
-          findings.push({
-            id: `pii_${seq++}`,
-            kind,
-            match: m[0],
-            pageNumber: p,
-            rect: { x: Math.max(0, x - 0.004), y: Math.max(0, y - 0.003), w: Math.min(1, w + 0.008), h: Math.min(1, h + 0.006) },
-          });
-        }
-      }
-    }
-  }
-  await pdf.destroy();
-  return findings;
 }
 
 export async function permanentlyRedactBoxes(
@@ -1121,6 +1265,7 @@ export async function checkFakeRedactions(bytes: Uint8Array): Promise<{ pageCoun
 
 export interface PrivacyScanReport {
   piiFindings: PiiFinding[];
+  pagesWithoutText: number[];
   metadata: PdfMetadataInfo;
   hasJavaScript: boolean;
   hasEmbeddedFiles: boolean;
@@ -1128,8 +1273,8 @@ export interface PrivacyScanReport {
 }
 
 export async function scanPrivacyRisks(bytes: Uint8Array): Promise<PrivacyScanReport> {
-  const [piiFindings, metadata] = await Promise.all([findPiiInPdf(bytes), readPdfMetadata(bytes)]);
-  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const [{ findings: piiFindings, pagesWithoutText }, metadata] = await Promise.all([findPiiInPdf(bytes), readPdfMetadata(bytes)]);
+  const doc = await openPdf(bytes);
   let hasJavaScript = false;
   for (const [, obj] of doc.context.enumerateIndirectObjects()) {
     if (obj instanceof PDFDict && (obj.has(PDFName.of('JS')) || obj.get(PDFName.of('S'))?.toString() === '/JavaScript')) {
@@ -1137,10 +1282,11 @@ export async function scanPrivacyRisks(bytes: Uint8Array): Promise<PrivacyScanRe
       break;
     }
   }
-  const hasEmbeddedFiles = doc.catalog.has(PDFName.of('Names'));
+  const hasEmbeddedFiles = hasAttachments(doc);
   const riskScore = piiFindings.length * 2 + (hasJavaScript ? 4 : 0) + (metadata.author ? 1 : 0) + (hasEmbeddedFiles ? 2 : 0);
   return {
     piiFindings,
+    pagesWithoutText,
     metadata,
     hasJavaScript,
     hasEmbeddedFiles,
@@ -1161,7 +1307,9 @@ export async function repairPdfBytes(bytes: Uint8Array): Promise<{ bytes: Uint8A
 
   // Step 2: try lenient pdf-lib rebuild
   try {
-    const src = await PDFDocument.load(sliced, { ignoreEncryption: true, throwOnInvalidObject: false });
+    let src = await PDFDocument.load(sliced, { ignoreEncryption: true, throwOnInvalidObject: false });
+    if (src.isEncrypted) src = await openPdf(sliced);
+    if (src.getPageCount() === 0) throw new Error('No pages found');
     const out = await PDFDocument.create();
     const copied = await out.copyPages(src, src.getPageIndices());
     copied.forEach((p) => out.addPage(p));

@@ -122,88 +122,110 @@ export async function computeFileHashes(bytes: Uint8Array): Promise<FileHashes> 
   };
 }
 
-/* ===================== Multi-page Uncompressed Baseline TIFF Encoder ===================== */
+/* ===================== Multi-page TIFF Encoder ===================== */
 
-export function encodeCanvasesToMultiPageTiff(canvases: HTMLCanvasElement[], dpi = 150): Uint8Array {
-  // Baseline little-endian RGB uncompressed TIFF (supports 1..N pages cleanly in viewers & Photoshop)
-  const pagesData = canvases.map((canvas) => {
+/** PackBits, the lossless run-length compression every TIFF reader supports. Rows are packed separately. */
+function packBits(rgb: Uint8Array, rowBytes: number): Uint8Array {
+  const out = new Uint8Array(rgb.length + (Math.ceil(rowBytes / 128) + 1) * Math.ceil(rgb.length / rowBytes));
+  let o = 0;
+  for (let row = 0; row < rgb.length; row += rowBytes) {
+    const end = row + rowBytes;
+    let i = row;
+    while (i < end) {
+      let run = 1;
+      while (i + run < end && run < 128 && rgb[i + run] === rgb[i]) run++;
+      if (run >= 3) {
+        out[o++] = 257 - run;
+        out[o++] = rgb[i];
+        i += run;
+        continue;
+      }
+      const start = i;
+      while (i < end && i - start < 128 && !(i + 2 < end && rgb[i] === rgb[i + 1] && rgb[i] === rgb[i + 2])) i++;
+      out[o++] = i - start - 1;
+      out.set(rgb.subarray(start, i), o);
+      o += i - start;
+    }
+  }
+  return out.slice(0, o);
+}
+
+/** Little-endian RGB TIFF with any number of pages. Pages are compressed as they are added to save memory. */
+export class TiffWriter {
+  private pages: { w: number; h: number; data: Uint8Array }[] = [];
+
+  constructor(private readonly dpi = 150) {}
+
+  addPage(canvas: HTMLCanvasElement): void {
     const w = canvas.width;
     const h = canvas.height;
-    const ctx = canvas.getContext('2d')!;
-    const rgba = ctx.getImageData(0, 0, w, h).data;
+    const rgba = canvas.getContext('2d')!.getImageData(0, 0, w, h).data;
     const rgb = new Uint8Array(w * h * 3);
     for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
       rgb[j] = rgba[i];
       rgb[j + 1] = rgba[i + 1];
       rgb[j + 2] = rgba[i + 2];
     }
-    return { w, h, rgb };
-  });
-
-  // Layout: 8-byte header, then per page: IFD (2 + 12*12 + 4 = 150 bytes) + BPS(6) + XRes(8) + YRes(8) + RGB
-  const tagCount = 12;
-  const ifdSize = 2 + tagCount * 12 + 4;
-  const extraSize = 6 + 8 + 8; // BitsPerSample(3xSHORT) + XRes(RATIONAL) + YRes(RATIONAL)
-  let totalSize = 8;
-  for (const p of pagesData) totalSize += ifdSize + extraSize + p.rgb.byteLength;
-
-  const out = new ArrayBuffer(totalSize);
-  const dv = new DataView(out);
-  const u8 = new Uint8Array(out);
-
-  // Header: "II" (little-endian), 42, offset to first IFD (8)
-  u8[0] = 0x49;
-  u8[1] = 0x49;
-  dv.setUint16(2, 42, true);
-  dv.setUint32(4, 8, true);
-
-  let offset = 8;
-  for (let i = 0; i < pagesData.length; i++) {
-    const p = pagesData[i];
-    const ifdOffset = offset;
-    const bpsOffset = ifdOffset + ifdSize;
-    const xResOffset = bpsOffset + 6;
-    const yResOffset = xResOffset + 8;
-    const stripOffset = yResOffset + 8;
-    const nextIfdOffset = i < pagesData.length - 1 ? stripOffset + p.rgb.byteLength : 0;
-
-    dv.setUint16(ifdOffset, tagCount, true);
-    let t = ifdOffset + 2;
-    const writeTag = (tag: number, type: number, count: number, value: number) => {
-      dv.setUint16(t, tag, true);
-      dv.setUint16(t + 2, type, true);
-      dv.setUint32(t + 4, count, true);
-      dv.setUint32(t + 8, value, true);
-      t += 12;
-    };
-
-    writeTag(254, 4, 1, 0); // NewSubfileType
-    writeTag(256, 4, 1, p.w); // ImageWidth
-    writeTag(257, 4, 1, p.h); // ImageLength
-    writeTag(258, 3, 3, bpsOffset); // BitsPerSample
-    writeTag(259, 3, 1, 1); // Compression: None
-    writeTag(262, 3, 1, 2); // Photometric: RGB
-    writeTag(273, 4, 1, stripOffset); // StripOffsets
-    writeTag(277, 3, 1, 3); // SamplesPerPixel
-    writeTag(278, 4, 1, p.h); // RowsPerStrip
-    writeTag(279, 4, 1, p.rgb.byteLength); // StripByteCounts
-    writeTag(282, 5, 1, xResOffset); // XResolution
-    writeTag(283, 5, 1, yResOffset); // YResolution
-    dv.setUint32(t, nextIfdOffset, true);
-
-    dv.setUint16(bpsOffset, 8, true);
-    dv.setUint16(bpsOffset + 2, 8, true);
-    dv.setUint16(bpsOffset + 4, 8, true);
-    dv.setUint32(xResOffset, dpi, true);
-    dv.setUint32(xResOffset + 4, 1, true);
-    dv.setUint32(yResOffset, dpi, true);
-    dv.setUint32(yResOffset + 4, 1, true);
-
-    u8.set(p.rgb, stripOffset);
-    offset = stripOffset + p.rgb.byteLength;
+    this.pages.push({ w, h, data: packBits(rgb, w * 3) });
   }
 
-  return u8;
+  finish(): Uint8Array {
+    const tagCount = 12;
+    const ifdSize = 2 + tagCount * 12 + 4;
+    const extraSize = 6 + 8 + 8; // BitsPerSample + XResolution + YResolution
+    // Every page starts on an even offset, as the format requires
+    const pageSize = (p: { data: Uint8Array }) => ifdSize + extraSize + p.data.byteLength + (p.data.byteLength % 2);
+    const totalSize = this.pages.reduce((s, p) => s + pageSize(p), 8);
+    if (totalSize > 2_000_000_000) throw new Error('This document is too large for a single TIFF file. Split it first.');
+
+    const u8 = new Uint8Array(totalSize);
+    const dv = new DataView(u8.buffer);
+    u8[0] = 0x49;
+    u8[1] = 0x49;
+    dv.setUint16(2, 42, true);
+    dv.setUint32(4, 8, true);
+
+    let offset = 8;
+    this.pages.forEach((p, i) => {
+      const bpsOffset = offset + ifdSize;
+      const xResOffset = bpsOffset + 6;
+      const yResOffset = xResOffset + 8;
+      const stripOffset = yResOffset + 8;
+      const next = offset + pageSize(p);
+
+      dv.setUint16(offset, tagCount, true);
+      let t = offset + 2;
+      const writeTag = (tag: number, type: number, count: number, value: number) => {
+        dv.setUint16(t, tag, true);
+        dv.setUint16(t + 2, type, true);
+        dv.setUint32(t + 4, count, true);
+        dv.setUint32(t + 8, value, true);
+        t += 12;
+      };
+      writeTag(254, 4, 1, this.pages.length > 1 ? 2 : 0); // NewSubfileType: page of a multi-page document
+      writeTag(256, 4, 1, p.w); // ImageWidth
+      writeTag(257, 4, 1, p.h); // ImageLength
+      writeTag(258, 3, 3, bpsOffset); // BitsPerSample
+      writeTag(259, 3, 1, 32773); // Compression: PackBits
+      writeTag(262, 3, 1, 2); // Photometric: RGB
+      writeTag(273, 4, 1, stripOffset); // StripOffsets
+      writeTag(277, 3, 1, 3); // SamplesPerPixel
+      writeTag(278, 4, 1, p.h); // RowsPerStrip
+      writeTag(279, 4, 1, p.data.byteLength); // StripByteCounts
+      writeTag(282, 5, 1, xResOffset); // XResolution
+      writeTag(283, 5, 1, yResOffset); // YResolution
+      dv.setUint32(t, i < this.pages.length - 1 ? next : 0, true);
+
+      for (let k = 0; k < 3; k++) dv.setUint16(bpsOffset + k * 2, 8, true);
+      for (const at of [xResOffset, yResOffset]) {
+        dv.setUint32(at, this.dpi, true);
+        dv.setUint32(at + 4, 1, true);
+      }
+      u8.set(p.data, stripOffset);
+      offset = next;
+    });
+    return u8;
+  }
 }
 
 /* ===================== Minimal Valid OpenXML PPTX Builder (via JSZip) ===================== */
@@ -431,35 +453,94 @@ export interface DiffLine {
   text: string;
 }
 
-export function diffLines(oldText: string, newText: string): DiffLine[] {
-  const a = oldText.split('\n').slice(0, 600);
-  const b = newText.split('\n').slice(0, 600);
+/** Classic longest-common-subsequence diff for blocks small enough to compare in full */
+function lcsDiff(a: string[], b: string[], out: DiffLine[]): void {
   const m = a.length;
-  const n = b.length;
-  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
-
+  const w = b.length + 1;
+  const dp = new Uint32Array((m + 1) * w);
   for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    for (let j = b.length - 1; j >= 0; j--) {
+      dp[i * w + j] = a[i] === b[j] ? dp[(i + 1) * w + j + 1] + 1 : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
     }
   }
-
-  const res: DiffLine[] = [];
-  let i = 0, j = 0;
-  while (i < m && j < n) {
+  let i = 0;
+  let j = 0;
+  while (i < m && j < b.length) {
     if (a[i] === b[j]) {
-      res.push({ type: 'same', text: a[i] });
-      i++;
+      out.push({ type: 'same', text: a[i++] });
       j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      res.push({ type: 'remove', text: a[i] });
-      i++;
+    } else if (dp[(i + 1) * w + j] >= dp[i * w + j + 1]) out.push({ type: 'remove', text: a[i++] });
+    else out.push({ type: 'add', text: b[j++] });
+  }
+  while (i < m) out.push({ type: 'remove', text: a[i++] });
+  while (j < b.length) out.push({ type: 'add', text: b[j++] });
+}
+
+/** Lines that occur exactly once on both sides, in matching order: safe points to split a large diff */
+function findAnchors(a: string[], b: string[]): [number, number][] {
+  const count = new Map<string, { inA: number; inB: number; i: number; j: number }>();
+  a.forEach((t, i) => {
+    const e = count.get(t) ?? { inA: 0, inB: 0, i, j: -1 };
+    e.inA++;
+    count.set(t, e);
+  });
+  b.forEach((t, j) => {
+    const e = count.get(t);
+    if (e) {
+      e.inB++;
+      e.j = j;
+    }
+  });
+  const pairs = Array.from(count.values()).filter((e) => e.inA === 1 && e.inB === 1);
+  // Longest increasing subsequence of j (pairs are already sorted by i)
+  const tails: number[] = [];
+  const prev = new Array<number>(pairs.length).fill(-1);
+  pairs.forEach((p, k) => {
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pairs[tails[mid]].j < p.j) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) prev[k] = tails[lo - 1];
+    tails[lo] = k;
+  });
+  const anchors: [number, number][] = [];
+  for (let k = tails.length ? tails[tails.length - 1] : -1; k >= 0; k = prev[k]) anchors.push([pairs[k].i, pairs[k].j]);
+  return anchors.reverse();
+}
+
+function diffBlock(a: string[], b: string[], out: DiffLine[]): void {
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) out.push({ type: 'same', text: a[head++] });
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  const midA = a.slice(head, a.length - tail);
+  const midB = b.slice(head, b.length - tail);
+
+  if ((midA.length + 1) * (midB.length + 1) <= 4_000_000) {
+    lcsDiff(midA, midB, out);
+  } else {
+    const anchors = findAnchors(midA, midB);
+    if (anchors.length === 0) {
+      midA.forEach((text) => out.push({ type: 'remove', text }));
+      midB.forEach((text) => out.push({ type: 'add', text }));
     } else {
-      res.push({ type: 'add', text: b[j] });
-      j++;
+      let [i, j] = [0, 0];
+      for (const [ai, bj] of anchors) {
+        diffBlock(midA.slice(i, ai), midB.slice(j, bj), out);
+        out.push({ type: 'same', text: midA[ai] });
+        [i, j] = [ai + 1, bj + 1];
+      }
+      diffBlock(midA.slice(i), midB.slice(j), out);
     }
   }
-  while (i < m) res.push({ type: 'remove', text: a[i++] });
-  while (j < n) res.push({ type: 'add', text: b[j++] });
-  return res;
+  for (let k = a.length - tail; k < a.length; k++) out.push({ type: 'same', text: a[k] });
+}
+
+export function diffLines(oldText: string, newText: string): DiffLine[] {
+  const out: DiffLine[] = [];
+  diffBlock(oldText.split('\n'), newText.split('\n'), out);
+  return out;
 }

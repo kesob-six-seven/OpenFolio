@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument } from 'pdf-lib';
 import { createWorker } from 'tesseract.js';
 import {
   ArrowLeft,
@@ -19,6 +19,7 @@ import {
   extractFullPdfText,
   summarizeTextExtractive,
 } from '../../lib/pdfAdvanced';
+import { addTextPages, canvasBytes, drawInvisibleText } from '../../lib/pdfText';
 import { diffLines } from '../../lib/cryptoAndDiff';
 import { downloadBytes, downloadText, fileToUint8Array, stripExtension } from '../../lib/format';
 import { DropZone } from '../ui/DropZone';
@@ -88,6 +89,7 @@ export const AiAndOcrTools: React.FC<AiAndOcrToolsProps> = ({
       const bytes = await fileToUint8Array(f);
       setPdfName(f.name);
       setPdfBytes(bytes);
+      setOcrImageFiles([]);
       const extracted = await extractFullPdfText(bytes);
       setPages(extracted.pages);
       if (tool.id === 'ai-summarizer') {
@@ -167,7 +169,6 @@ export const AiAndOcrTools: React.FC<AiAndOcrToolsProps> = ({
       });
 
       const outDoc = await PDFDocument.create();
-      const font = await outDoc.embedFont(StandardFonts.Helvetica);
       const chunks: string[] = [];
 
       if (pdfBytes) {
@@ -175,31 +176,31 @@ export const AiAndOcrTools: React.FC<AiAndOcrToolsProps> = ({
         for (let i = 1; i <= pdf.numPages; i++) {
           setProgressText(`OCR scanning page ${i} of ${pdf.numPages}…`);
           const { canvas, baseWidth, baseHeight } = await renderPdfPageToCanvas(pdf, i, { scale: 2, background: '#ffffff' });
-          const { data } = await worker.recognize(canvas);
+          const { data } = await worker.recognize(canvas, {}, { text: true, blocks: true });
           const text = data.text.trim();
           chunks.push(`--- Page ${i} ---\n${text}`);
 
-          const png = await new Promise<Uint8Array>((res, rej) =>
-            canvas.toBlob((b) => (b ? b.arrayBuffer().then((ab) => res(new Uint8Array(ab)), rej) : rej()), 'image/png'),
-          );
-          const emb = await outDoc.embedPng(png);
+          const emb = await outDoc.embedPng(await canvasBytes(canvas, 'image/png'));
           const page = outDoc.addPage([baseWidth, baseHeight]);
           page.drawImage(emb, { x: 0, y: 0, width: baseWidth, height: baseHeight });
 
-          // Overlay invisible selectable text layer for searchability
-          const safe = text.replace(/[^\x20-\x7E\n]/g, ' ');
-          const lines = safe.split('\n').slice(0, 60);
-          lines.forEach((line, li) => {
-            if (!line.trim()) return;
-            page.drawText(line.slice(0, 140), {
-              x: 18,
-              y: Math.max(12, baseHeight - 24 - li * 12),
-              size: 8,
-              font,
-              color: rgb(0, 0, 0),
-              opacity: 0.01,
-            });
-          });
+          // Invisible text exactly over each recognised word, so it can be searched and selected
+          const scale = canvas.width / baseWidth;
+          const lines = (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines));
+          for (const line of lines) {
+            const size = (line.bbox.y1 - line.bbox.y0) / scale;
+            for (const [i, word] of line.words.entries()) {
+              // The space reaches to the next word, so copied text keeps its word breaks
+              const next = line.words[i + 1];
+              const end = next ? Math.max(word.bbox.x1, next.bbox.x0) : word.bbox.x1;
+              drawInvisibleText(page, next ? `${word.text} ` : word.text, {
+                x: word.bbox.x0 / scale,
+                y: baseHeight - line.bbox.y1 / scale + size * 0.2,
+                width: (end - word.bbox.x0) / scale,
+                size,
+              });
+            }
+          }
         }
         await pdf.destroy();
       } else {
@@ -210,23 +211,21 @@ export const AiAndOcrTools: React.FC<AiAndOcrToolsProps> = ({
           const text = data.text.trim();
           chunks.push(`--- Page ${i + 1}: ${f.name} ---\n${text}`);
 
-          const page = outDoc.addPage([595.28, 841.89]);
-          let y = 780;
-          for (const para of text.replace(/[^\x20-\x7E\n]/g, ' ').split('\n')) {
-            if (y < 52) break;
-            page.drawText(para.slice(0, 92), { x: 48, y, size: 11, font, color: rgb(0.1, 0.1, 0.12) });
-            y -= 17;
-          }
+          await addTextPages(outDoc, text || '(No text recognised)');
         }
       }
 
+      const foundText = chunks.some((c) => c.split('\n').slice(1).join('').trim());
       const outBytes = await outDoc.save({ useObjectStreams: true });
       const outName = `${stripExtension(pdfName || 'scanned')}_ocr.pdf`;
       setOcrText(chunks.join('\n\n'));
       setOcrPdfResult({ bytes: outBytes, name: outName });
-      onToast('success', 'OCR complete!', 'Searchable PDF is ready to download.');
+      if (foundText) onToast('success', 'OCR complete!', 'Searchable PDF is ready to download.');
+      else onToast('warning', 'No text was recognised', 'Check the language, or try a sharper scan.');
     } catch (e) {
-      onToast('error', 'OCR failed', (e as Error).message);
+      const reason = typeof e === 'string' ? e : ((e as Error)?.message ?? '');
+      const offline = !reason || /network|fetch|importScripts/i.test(reason);
+      onToast('error', 'OCR failed', offline ? 'The OCR engine could not be downloaded. Check your internet connection and try again.' : reason);
     } finally {
       if (worker) await worker.terminate();
       setBusy(false);
@@ -245,6 +244,7 @@ export const AiAndOcrTools: React.FC<AiAndOcrToolsProps> = ({
       if (side === 'a') setCompareA(info);
       else setCompareB(info);
       setComparePage(1);
+      setVisualUrls(null);
       onToast('success', `Loaded PDF ${side.toUpperCase()}: ${f.name}`);
     } catch (e) {
       onToast('error', 'Failed to read PDF', (e as Error).message);

@@ -115,9 +115,11 @@ export const MergeOrganizeView: React.FC<MergeOrganizeViewProps> = ({
   };
 
   const applyExtractRange = () => {
-    const keep = new Set(parsePageRange(rangeInput, pages.length));
-    if (keep.size === 0) {
-      onToast('warning', 'Invalid range', `Enter numbers between 1 and ${pages.length}, e.g. 1-3, 5`);
+    let keep: Set<number>;
+    try {
+      keep = new Set(parsePageRange(rangeInput, pages.length));
+    } catch (e) {
+      onToast('warning', 'Invalid range', (e as Error).message);
       return;
     }
     setPages((prev) => prev.map((p, idx) => ({ ...p, deleted: !keep.has(idx + 1) })));
