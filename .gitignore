@@ -33,3 +33,4 @@ Thumbs.db
 
 # promo video working files
 promo/.work/
+__pycache__/
