@@ -30,7 +30,3 @@ openfolio-vercel.zip
 .DS_Store
 Thumbs.db
 *.local
-
-# promo video working files
-promo/.work/
-__pycache__/
