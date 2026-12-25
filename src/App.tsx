@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { FolderOpen, Sun, Moon, Command, Clock, Star, Trash2, ArrowLeft, UploadCloud } from 'lucide-react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { FolderOpen, Sun, Moon, Command, Clock, Star, Trash2, ArrowLeft, UploadCloud, Loader2 } from 'lucide-react';
 import type { AppView, OpenDocument, RecentFileMeta, ToastMessage } from './types';
 import {
   ALL_TOOLS,
@@ -10,7 +10,6 @@ import {
   type ToolDefinition,
 } from './data/toolsCatalog';
 import { UNIVERSAL_ACCEPT, getDocKindBadgeColor, getDocKindLabel } from './lib/fileDetect';
-import { loadFileAsOpenDocument } from './lib/openFile';
 import {
   clearRecentDocuments,
   deleteRecentDocument,
@@ -18,29 +17,26 @@ import {
   loadRecentDocument,
   saveRecentDocument,
 } from './lib/storage';
-import {
-  createBlankDoc,
-  createSampleDocxDoc,
-  createSamplePdfDoc,
-  createSampleSpreadsheetDoc,
-} from './lib/sampleDocs';
 import { formatBytes, formatRelativeTime, uid } from './lib/format';
 import { Sidebar } from './components/Sidebar';
 import { HomeView } from './components/HomeView';
-import { ImagesToPdfView } from './components/ImagesToPdfView';
-import { PdfToImagesView } from './components/PdfToImagesView';
-import { CompressPdfView } from './components/CompressPdfView';
-import { MergeOrganizeView } from './components/MergeOrganizeView';
-import { DocumentStudioView } from './components/DocumentStudioView';
-import { GenericBatchPdfTool } from './components/tools/GenericBatchPdfTool';
-import { AiAndOcrTools } from './components/tools/AiAndOcrTools';
-import { CreativeTools } from './components/tools/CreativeTools';
-import { BusinessTools } from './components/tools/BusinessTools';
-import { CollabTools } from './components/tools/CollabTools';
 import { AboutView, ShortcutsView } from './components/tools/ResourceViews';
 import { ToolIcon } from './components/tools/ToolIcon';
 import { ToastContainer } from './components/ui/Toast';
 import { CommandPalette } from './components/ui/CommandPalette';
+import { ErrorBoundary } from './components/ui/ErrorBoundary';
+
+// Each view is downloaded when it is first opened, so the start page stays fast
+const ImagesToPdfView = lazy(() => import('./components/ImagesToPdfView').then((m) => ({ default: m.ImagesToPdfView })));
+const PdfToImagesView = lazy(() => import('./components/PdfToImagesView').then((m) => ({ default: m.PdfToImagesView })));
+const CompressPdfView = lazy(() => import('./components/CompressPdfView').then((m) => ({ default: m.CompressPdfView })));
+const MergeOrganizeView = lazy(() => import('./components/MergeOrganizeView').then((m) => ({ default: m.MergeOrganizeView })));
+const DocumentStudioView = lazy(() => import('./components/DocumentStudioView').then((m) => ({ default: m.DocumentStudioView })));
+const GenericBatchPdfTool = lazy(() => import('./components/tools/GenericBatchPdfTool').then((m) => ({ default: m.GenericBatchPdfTool })));
+const AiAndOcrTools = lazy(() => import('./components/tools/AiAndOcrTools').then((m) => ({ default: m.AiAndOcrTools })));
+const CreativeTools = lazy(() => import('./components/tools/CreativeTools').then((m) => ({ default: m.CreativeTools })));
+const BusinessTools = lazy(() => import('./components/tools/BusinessTools').then((m) => ({ default: m.BusinessTools })));
+const CollabTools = lazy(() => import('./components/tools/CollabTools').then((m) => ({ default: m.CollabTools })));
 
 export function App() {
   const [activeView, setActiveView] = useState<AppView>('home');
@@ -139,6 +135,7 @@ export function App() {
       let opened = 0;
       for (const file of files) {
         try {
+          const { loadFileAsOpenDocument } = await import('./lib/openFile');
           const doc = await loadFileAsOpenDocument(file);
           setOpenDocs((prev) => [...prev, doc]);
           lastId = doc.id;
@@ -236,10 +233,18 @@ export function App() {
     void refreshRecent();
   }, [openDocs, refreshRecent]);
 
-  const handleNewDoc = useCallback((kind: 'docx' | 'spreadsheet' | 'markdown' | 'text') => openDocumentObj(createBlankDoc(kind)), [openDocumentObj]);
+  const handleNewDoc = useCallback(async (kind: 'docx' | 'spreadsheet' | 'markdown' | 'text') => {
+    try {
+      const { createBlankDoc } = await import('./lib/sampleDocs');
+      openDocumentObj(createBlankDoc(kind));
+    } catch (e) {
+      addToast('error', 'Could not create document', (e as Error).message);
+    }
+  }, [openDocumentObj, addToast]);
 
   const handleTrySample = useCallback(async (kind: 'pdf' | 'docx' | 'xlsx') => {
     try {
+      const { createSampleDocxDoc, createSamplePdfDoc, createSampleSpreadsheetDoc } = await import('./lib/sampleDocs');
       const doc = kind === 'pdf' ? await createSamplePdfDoc() : kind === 'docx' ? await createSampleDocxDoc() : createSampleSpreadsheetDoc();
       openDocumentObj(doc);
       addToast('success', `Loaded ${doc.name}`);
@@ -366,13 +371,15 @@ export function App() {
         </header>
 
         <main className={`flex-1 min-h-0 ${isEditorFullHeight ? 'overflow-hidden' : 'overflow-y-auto'}`}>
+          <ErrorBoundary key={activeView === 'tool' ? activeTool?.id : activeView}>
+          <Suspense fallback={<div className="flex h-full min-h-[40vh] items-center justify-center"><Loader2 className="h-6 w-6 animate-spin text-accent" aria-label="Loading" /></div>}>
           {activeView === 'home' && (
             <HomeView
               activeCategory={activeCategory}
               onSelectCategory={setActiveCategory}
               onOpenTool={handleOpenTool}
               onOpenFiles={(f) => void handleOpenFiles(f)}
-              onNewDoc={handleNewDoc}
+              onNewDoc={(kind) => void handleNewDoc(kind)}
               onTrySample={(k) => void handleTrySample(k)}
               starredIds={starredIds}
               onToggleStar={handleToggleStar}
@@ -469,7 +476,7 @@ export function App() {
             <DocumentStudioView
               docs={openDocs} activeDocId={activeDocId} onSelectDoc={setActiveDocId} onCloseDoc={(id) => void handleCloseDoc(id)}
               onUpdateDoc={handleUpdateDoc} onOpenFiles={(f) => void handleOpenFiles(f)}
-              onTriggerFilePicker={() => fileInputRef.current?.click()} onNewDoc={handleNewDoc}
+              onTriggerFilePicker={() => fileInputRef.current?.click()} onNewDoc={(kind) => void handleNewDoc(kind)}
               onTrySample={(k) => void handleTrySample(k)} onOpenPdfInEditor={handleOpenPdfInEditor}
               onToast={addToast} darkMode={darkMode}
             />
@@ -499,12 +506,14 @@ export function App() {
           {activeView === 'tool' && activeTool && activeTool.runner === 'collab' && (
             <CollabTools key={activeTool.id} tool={activeTool} onBack={() => setActiveView('home')} onToast={addToast} />
           )}
+          </Suspense>
+          </ErrorBoundary>
         </main>
       </div>
 
       <CommandPalette
         open={paletteOpen} onClose={() => setPaletteOpen(false)} onOpenTool={handleOpenTool}
-        onOpenFile={() => fileInputRef.current?.click()} onNewDoc={handleNewDoc}
+        onOpenFile={() => fileInputRef.current?.click()} onNewDoc={(kind) => void handleNewDoc(kind)}
         darkMode={darkMode} onToggleDark={() => setDarkMode((d) => !d)}
       />
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

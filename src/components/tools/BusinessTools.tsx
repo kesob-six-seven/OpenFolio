@@ -5,7 +5,7 @@ import type { ToolDefinition } from '../../data/toolsCatalog';
 import { compressPdf } from '../../lib/pdfTools';
 import { splitPdfBySize } from '../../lib/pdfAdvanced';
 import { drawTextLine, measureText, wrapText } from '../../lib/pdfText';
-import { downloadBlob, downloadBytes, fileToUint8Array, formatBytes, sanitizeFilename, stripExtension, uid } from '../../lib/format';
+import { downloadBlob, downloadBytes, fileToUint8Array, formatBytes, rupeesInWords, sanitizeFilename, stripExtension, uid } from '../../lib/format';
 import { DropZone } from '../ui/DropZone';
 import { ToolIcon } from './ToolIcon';
 
@@ -137,7 +137,8 @@ export const BusinessTools: React.FC<BusinessToolsProps> = ({ tool, onBack, onTo
         ? [['IGST:', totalTax]]
         : [['CGST:', totalTax / 2], ['SGST:', totalTax / 2]];
       const noteLines = wrapText(inv.notes, reg, 9, right - left).filter(Boolean);
-      if (y - 70 - taxes.length * 16 < bottom) newPage();
+      const wordLines = wrapText(`Amount in words: ${rupeesInWords(grandTotal)}`, reg, 9.5, right - left);
+      if (y - 90 - taxes.length * 16 - wordLines.length * 13 < bottom) newPage();
       y -= 4;
       page.drawLine({ start: { x: 330, y }, end: { x: right, y }, thickness: 1, color: rgb(0.85, 0.85, 0.88) });
       y -= 16;
@@ -150,6 +151,12 @@ export const BusinessTools: React.FC<BusinessToolsProps> = ({ tool, onBack, onTo
       page.drawRectangle({ x: 340, y: y - 8, width: right - 340, height: 26, color: teal });
       await text('GRAND TOTAL:', 350, y, 10.5, bold, rgb(1, 1, 1));
       await textRight(`Rs. ${money(grandTotal)}`, col.amount, y, 10.5, bold, rgb(1, 1, 1));
+
+      y -= 30;
+      for (const line of wordLines) {
+        await text(line, left, y);
+        y -= 13;
+      }
 
       // Notes at the foot of the last page
       let notesY = 36 + noteLines.length * 12;
@@ -347,6 +354,7 @@ export const BusinessTools: React.FC<BusinessToolsProps> = ({ tool, onBack, onTo
                 <div>Subtotal: <strong>₹{subtotal.toFixed(2)}</strong></div>
                 {inv.interState ? <div>IGST: <strong>₹{totalTax.toFixed(2)}</strong></div> : <><div>CGST: <strong>₹{(totalTax / 2).toFixed(2)}</strong> · SGST: <strong>₹{(totalTax / 2).toFixed(2)}</strong></div></>}
                 <div className="text-base font-bold text-accent">Total: ₹{grandTotal.toFixed(2)}</div>
+                <div className="text-ink-muted">{rupeesInWords(grandTotal)}</div>
               </div>
             </div>
             <button onClick={() => void exportGstInvoicePdf()} disabled={busy} className="btn-primary">

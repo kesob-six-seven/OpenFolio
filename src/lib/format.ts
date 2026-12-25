@@ -125,3 +125,24 @@ export function fileToDataUrl(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
+
+const ONES = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve',
+  'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
+const TENS = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+
+function wholeInWords(n: number): string {
+  if (n < 20) return ONES[n];
+  if (n < 100) return `${TENS[Math.floor(n / 10)]} ${ONES[n % 10]}`.trim();
+  for (const [size, name] of [[1e7, 'Crore'], [1e5, 'Lakh'], [1e3, 'Thousand'], [100, 'Hundred']] as const) {
+    if (n >= size) return `${wholeInWords(Math.floor(n / size))} ${name} ${wholeInWords(n % size)}`.trim();
+  }
+  return '';
+}
+
+/** "Rupees One Lakh Twenty Thousand and Fifty Paise Only" (Indian numbering) */
+export function rupeesInWords(amount: number): string {
+  const total = Math.round(Math.abs(amount) * 100);
+  const paise = total % 100;
+  const words = `${amount < 0 ? 'Minus ' : ''}Rupees ${wholeInWords(Math.floor(total / 100)) || 'Zero'}`;
+  return `${words}${paise ? ` and ${wholeInWords(paise)} Paise` : ''} Only`;
+}
