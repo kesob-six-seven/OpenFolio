@@ -99,6 +99,10 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
   const dragRef = useRef<{ id: string; startX: number; startY: number; origX: number; origY: number; moved?: boolean } | null>(null);
   /** Text box whose current editing session already has an undo step */
   const textUndoRef = useRef<string | null>(null);
+  /** Text box or note that was just placed and still holds its placeholder text */
+  const newTextRef = useRef<string | null>(null);
+  /** The press that placed it is still going, so its mousedown must not take the focus away */
+  const keepFocusRef = useRef(false);
 
   // Always the latest values, for async callbacks and undo snapshots
   const currentRef = useRef<PdfEditorSnapshot>({ pages, annotations });
@@ -347,7 +351,20 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
     };
   };
 
+  // The browser moves the focus on mousedown, after pointerdown has opened the new text box
+  const handleOverlayMouseDown = (e: React.MouseEvent) => {
+    if (keepFocusRef.current) e.preventDefault();
+    keepFocusRef.current = false;
+  };
+
+  // Select the placeholder of a new text box, so typing replaces it
+  const handleTextFocus = (id: string, field: HTMLTextAreaElement) => {
+    if (newTextRef.current === id) field.select();
+    newTextRef.current = null;
+  };
+
   const handleOverlayPointerDown = (e: React.PointerEvent) => {
+    keepFocusRef.current = false;
     if (e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest('[data-ann-editor]')) return;
@@ -379,6 +396,8 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
       addAnnotation(ann);
       setSelectedAnnId(id);
       setEditingTextId(id);
+      newTextRef.current = id;
+      keepFocusRef.current = true;
       setTool('select');
       return;
     }
@@ -398,6 +417,8 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
       addAnnotation(ann);
       setSelectedAnnId(id);
       setEditingTextId(id);
+      newTextRef.current = id;
+      keepFocusRef.current = true;
       setTool('select');
       return;
     }
@@ -989,6 +1010,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
               <div
                 ref={overlayRef}
                 onPointerDown={handleOverlayPointerDown}
+                onMouseDown={handleOverlayMouseDown}
                 onPointerMove={handleOverlayPointerMove}
                 onPointerUp={handleOverlayPointerUp}
                 style={{ touchAction: tool === 'select' ? 'auto' : 'none' }}
@@ -1161,6 +1183,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
                             value={ann.text}
                             rows={Math.max(1, ann.text.split('\n').length)}
                             onChange={(e) => editText(ann.id, e.target.value)}
+                            onFocus={(e) => handleTextFocus(ann.id, e.currentTarget)}
                             onBlur={stopEditingText}
                             className="min-w-[80px] resize bg-transparent focus:outline-none"
                             style={{ color: ann.color, fontSize: 'inherit' }}
@@ -1204,6 +1227,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onChange, onToast }) 
                             value={ann.text}
                             rows={3}
                             onChange={(e) => editText(ann.id, e.target.value)}
+                            onFocus={(e) => handleTextFocus(ann.id, e.currentTarget)}
                             onBlur={stopEditingText}
                             className="w-36 resize bg-transparent text-xs focus:outline-none"
                           />
